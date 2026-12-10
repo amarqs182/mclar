@@ -1451,7 +1451,7 @@ static void SDLCALL gles_audio_callback(void *userdata, Uint8 *stream, int len) 
         uint64_t avail = g_audio_streams[s].wpos - g_audio_streams[s].rpos;
         if (!g_audio_streams[s].primed) {
 #if defined(__aarch64__)
-            const uint64_t prime_frames = 3072u; /* ~70ms cushion against PipeWire/frame jitter */
+            const uint64_t prime_frames = 4096u; /* ~93ms cushion (4x PipeWire quantum) */
 #else
             const uint64_t prime_frames = 1024u;
 #endif
@@ -1621,10 +1621,10 @@ void mc3_audio_init_sdl(void) {
         memset(&want, 0, sizeof(want));
         memset(&have, 0, sizeof(have));
 #if defined(__aarch64__)
-        /* ArchR PipeWire/rk817 runs natively at 48000 Hz; matching hardware rate
-         * avoids daemon-side resampling and 2048 samples gives a smooth 42.6ms period. */
+        /* ArchR PipeWire/rk817 runs natively at 48000 Hz / 1024 quantum (21.3ms);
+         * matching hardware rate & quantum + 93ms ring prime prevents underruns. */
         want.freq = 48000;
-        want.samples = 2048;
+        want.samples = 1024;
 #else
         want.freq = 44100;
         want.samples = 1024;
@@ -1673,10 +1673,10 @@ static int gles_init(int w, int h) {
         memset(&want, 0, sizeof(want));
         memset(&have, 0, sizeof(have));
 #if defined(__aarch64__)
-        /* ArchR PipeWire/rk817 runs natively at 48000 Hz; matching hardware rate
-         * avoids daemon-side resampling and 2048 samples gives a smooth 42.6ms period. */
+        /* ArchR PipeWire/rk817 runs natively at 48000 Hz / 1024 quantum (21.3ms);
+         * matching hardware rate & quantum + 93ms ring prime prevents underruns. */
         want.freq = 48000;
-        want.samples = 2048;
+        want.samples = 1024;
 #else
         want.freq = 44100;
         want.samples = 1024;

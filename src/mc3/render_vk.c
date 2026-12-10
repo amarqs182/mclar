@@ -404,6 +404,7 @@ typedef struct {
     uint32_t        bucket;
     int             hash_next;
     VkImage         img;
+    VkDeviceMemory  mem;
     VkImageView     view;
     VkDescriptorSet ds[2][2]; /* [clamp_u][clamp_v] pre-baked */
     int             mip_levels;
@@ -832,18 +833,24 @@ static vk_tex_entry *vk_get_cached_tex(VkCommandBuffer upload_cmd, const vk_mt_s
 
     if (!can_reuse_img) {
         if (slot->view) {
-            /* Rare eviction with different size: wait idle once before destroying. */
-            p_vkQueueWaitIdle(g_queue);
             p_vkDestroyImageView(g_dev, slot->view, NULL);
             p_vkDestroyImage(g_dev, slot->img, NULL);
+            if (slot->mem) { p_vkFreeMemory(g_dev, slot->mem, NULL); slot->mem = VK_NULL_HANDLE; }
             slot->view = VK_NULL_HANDLE;
             slot->img = VK_NULL_HANDLE;
         }
+        /* Try fast slab first; if slabs are full (after thousands of evictions),
+         * fall back to dedicated VkDeviceMemory that is freed on eviction. */
         if (vk_create_image_2d(w, h, VK_FORMAT_R8G8B8A8_UNORM,
                                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)mips, 1,
                                &slot->img, NULL, &slot->view) != 0) {
-            return NULL;
+            if (vk_create_image_2d(w, h, VK_FORMAT_R8G8B8A8_UNORM,
+                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                   VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)mips, 0,
+                                   &slot->img, &slot->mem, &slot->view) != 0) {
+                return NULL;
+            }
         }
         for (int cu = 0; cu < 2; cu++) {
             for (int cv = 0; cv < 2; cv++) {
@@ -1465,6 +1472,9 @@ static void vk_stage_push_cmd(uint8_t prim_topo, uint32_t first_vert, uint32_t v
                 return;
             }
             if (new_st.tex_enable && new_st.tex_addr && new_st.tex_func == 0 &&
+#ifdef PSP_DRAW_STATE_HAS_THROUGH
+                !new_st.through && !new_st.ortho && !prev->st.through && !prev->st.ortho &&
+#endif
                 (new_st.tex_addr & 0x1FFFFFFFu) >= 0x08000000u &&
                 prev->st.tex_enable && prev->st.tex_addr && prev->st.tex_func == 0 &&
                 (prev->st.tex_addr & 0x1FFFFFFFu) >= 0x08000000u &&
@@ -2024,7 +2034,8 @@ static void vk_set_target(uint32_t addr, uint32_t stride, int fmt) {
 }
 
 static void vk_finish(void) {
-    vk_stage_worker_drain();
+    /* Let stage_worker (Core 3) run asynchronously with ge_worker (Core 2);
+     * vk_present() drains the ring once at end-of-frame (matches render_gles.c). */
 }
 
 static void vk_swap_frame_lists(vk_frame_list *a, vk_frame_list *b) {
@@ -2262,6 +2273,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             continue;
         }
         if (c->mt_count > 1) {
+            s_cmd_ds[i] = VK_NULL_HANDLE; /* Never fall back to 1-slot g_white_ds on 14-slot g_pl_mt */
             VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
             dai.descriptorPool = fr->mt_pool;
             dai.descriptorSetCount = 1;
@@ -2313,6 +2325,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
 
     VkPipeline cur_pipe = VK_NULL_HANDLE;
     VkDescriptorSet cur_ds = VK_NULL_HANDLE;
+    int cur_is_mt = -1;
     int c_sx0 = -1, c_sy0 = -1, c_sw = -1, c_sh = -1;
     int c_ztest = -1, c_zwrite = -1, c_zfunc = -1;
     int c_cull = -1, c_cdir = -1, c_topo = -1;
@@ -2476,7 +2489,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                     cur_fbo->has_ge_draws = 1;
                     in_pass = 1;
                     p_vkCmdBindVertexBuffers(cmd, 0, 1, &fr->vbuf, &vb_off);
-                    cur_pipe = VK_NULL_HANDLE; cur_ds = VK_NULL_HANDLE;
+                    cur_pipe = VK_NULL_HANDLE; cur_ds = VK_NULL_HANDLE; cur_is_mt = -1;
                     c_sx0 = -1; c_ztest = -1; c_zwrite = -1; c_zfunc = -1;
                     c_cull = -1; c_cdir = -1; c_topo = -1;
                     c_sten = -1; c_sfunc = -1; c_smask = -1; c_sref = -1;
@@ -2504,7 +2517,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 vk_begin_fbo_pass(cmd, cur_fbo, do_clr_c, clr_rgba, do_clr_d, clr_z, do_clr_s, discard_z, 0);
                 in_pass = 1;
                 p_vkCmdBindVertexBuffers(cmd, 0, 1, &fr->vbuf, &vb_off);
-                cur_pipe = VK_NULL_HANDLE; cur_ds = VK_NULL_HANDLE;
+                cur_pipe = VK_NULL_HANDLE; cur_ds = VK_NULL_HANDLE; cur_is_mt = -1;
                 c_sx0 = -1; c_ztest = -1; c_zwrite = -1; c_zfunc = -1;
                 c_cull = -1; c_cdir = -1; c_topo = -1;
                 c_sten = -1; c_sfunc = -1; c_smask = -1; c_sref = -1;
@@ -2643,15 +2656,24 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             }
         }
 
-        /* Bind texture descriptor set */
+        /* Bind texture descriptor set (invalidate on incompatible PipelineLayout switch!) */
+        int is_mt = (sh_id == VK_SH_MT || sh_id == VK_SH_ATEST_MT);
+        if (is_mt != cur_is_mt) {
+            cur_ds = VK_NULL_HANDLE;
+            c_pc_valid = 0;
+            cur_is_mt = is_mt;
+        }
         if (sh_id != VK_SH_NOTEX) {
             VkDescriptorSet ds = s_cmd_ds[i];
-            if (fbo_src && fbo_src->has_ge_draws) {
-                ds = (fbo_src == cur_fbo) ? cur_fbo->scratch_ds : fbo_src->color_ds;
+            if (is_mt) {
+                if (ds == VK_NULL_HANDLE) continue;
+            } else {
+                if (fbo_src && fbo_src->has_ge_draws) {
+                    ds = (fbo_src == cur_fbo) ? cur_fbo->scratch_ds : fbo_src->color_ds;
+                }
+                if (!ds) ds = g_white_ds;
             }
-            if (!ds) ds = g_white_ds;
             if (ds != cur_ds) {
-                int is_mt = (sh_id == VK_SH_MT || sh_id == VK_SH_ATEST_MT);
                 p_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                           is_mt ? g_pl_mt : g_pl_tex1, 0, 1, &ds, 0, NULL);
                 cur_ds = ds;
