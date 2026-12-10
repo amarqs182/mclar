@@ -9,7 +9,7 @@
 
 #include "psprecomp/render.h"
 
-extern const psp_render_backend psp_render_vulkan;
+extern psp_render_backend psp_render_vulkan;
 
 /* Main-thread presentation + SDL2 event loop for the Vulkan backend. */
 void vulkan_present_loop(void);

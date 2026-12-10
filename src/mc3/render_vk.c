@@ -116,6 +116,7 @@ static PFN_vkGetInstanceProcAddr g_vkGetInstanceProcAddr = NULL;
     X(vkCmdBindPipeline) \
     X(vkCmdBindDescriptorSets) \
     X(vkCmdBindVertexBuffers) \
+    X(vkCmdBindIndexBuffer) \
     X(vkCmdPushConstants) \
     X(vkCmdSetViewport) \
     X(vkCmdSetScissor) \
@@ -132,6 +133,7 @@ static PFN_vkGetInstanceProcAddr g_vkGetInstanceProcAddr = NULL;
     X(vkCmdSetStencilReference) \
     X(vkCmdSetBlendConstants) \
     X(vkCmdDraw) \
+    X(vkCmdDrawIndexed) \
     X(vkCmdCopyBufferToImage) \
     X(vkCmdCopyImageToBuffer) \
     X(vkCmdClearColorImage)
@@ -199,6 +201,9 @@ static inline uint32_t fnv1a_32(const uint8_t *data, uint32_t len) {
 #define VK_PIPE_CACHE_MAX       256
 #define VK_MT_DESC_PER_FRAME    512
 #define VK_VBUF_BYTES           (12u * 1024u * 1024u)  /* 12 MB = 393k verts */
+#define VK_RAW_VBUF_BYTES       (6u * 1024u * 1024u)   /* 6 MB = 174k raw verts */
+#define VK_RAW_IBUF_BYTES       (1u * 1024u * 1024u)   /* 1 MB = 524k uint16 idxs */
+#define VK_RAW_UBO_MAX          2048u                  /* 2048 x 768B = 1.5 MB */
 #define VK_TEX_STAGING_BYTES    (8u * 1024u * 1024u)   /* 8 MB staging */
 #define VK_TEX_SLAB_BYTES       (4u * 1024u * 1024u)   /* 4 MB GPU slabs */
 #define VK_TEX_MAX_SLABS        64
@@ -209,6 +214,43 @@ typedef struct {
     float    u, v, q;
     float    fog;
 } vk_vert; /* 32 bytes */
+
+typedef struct {
+    float    x, y, z;
+    uint32_t rgba;
+    float    u, v;
+    float    nx, ny, nz;
+} vk_raw_vert; /* 36 bytes */
+
+typedef struct {
+    float   mvp[16];
+    float   wv_z[4];
+    float   uv_xform[4];
+    float   scales_fog[4];
+    int32_t modes[4];
+    float   world_c0[4];
+    float   world_c1[4];
+    float   world_c2[4];
+    float   tmat[12];
+    float   env_lu[4];
+    float   env_lv[4];
+    float   mat_emis[4];
+    float   mat_amb[4];
+    float   mat_diff[4];
+    float   mat_spec[4];
+    float   lt_global_amb[4];
+    int32_t lt_on[4];
+    int32_t lt_type[4];
+    int32_t lt_comp[4];
+    float   lt_pos[16];
+    float   lt_dir[16];
+    float   lt_att[16];
+    float   lt_amb[16];
+    float   lt_diff[16];
+    float   lt_spec[16];
+} vk_raw_ubo; /* 768 bytes (3 * 256, aligned for dynamic UBO) */
+
+_Static_assert(sizeof(vk_raw_ubo) == 768, "vk_raw_ubo must be 768 bytes (std140 + 256B aligned)");
 
 typedef struct {
     uint32_t tex_addr;
@@ -230,11 +272,22 @@ typedef struct {
     uint32_t       clut_len;
     uint32_t       clut_hash;
     uint32_t       data_hash;
+    uint8_t        is_raw;
+    uint8_t        raw_lit;
+    uint16_t       xform_idx;
+    uint32_t       raw_vbase;
+    uint32_t       raw_first_idx;
 } vk_cmd;
 
 typedef struct {
     vk_vert    *verts;
     uint32_t    vert_count, vert_cap;
+    vk_raw_vert *raw_verts;
+    uint32_t    raw_vert_count, raw_vert_cap;
+    uint16_t   *raw_idxs;
+    uint32_t    raw_idx_count, raw_idx_cap;
+    vk_raw_ubo *raw_ubos;
+    uint32_t    raw_ubo_count, raw_ubo_cap;
     vk_cmd     *cmds;
     uint32_t    cmd_count, cmd_cap;
     uint8_t    *cluts;
@@ -290,9 +343,12 @@ static VkSampler        g_fbo_sampler = VK_NULL_HANDLE;
 /* Descriptor layouts & pools */
 static VkDescriptorSetLayout g_dsl_tex1 = VK_NULL_HANDLE;
 static VkDescriptorSetLayout g_dsl_mt   = VK_NULL_HANDLE;
+static VkDescriptorSetLayout g_dsl_ubo  = VK_NULL_HANDLE;
 static VkPipelineLayout      g_pl_tex1  = VK_NULL_HANDLE;
 static VkPipelineLayout      g_pl_mt    = VK_NULL_HANDLE;
+static VkPipelineLayout      g_pl_raw   = VK_NULL_HANDLE;
 static VkDescriptorPool      g_tex1_pool = VK_NULL_HANDLE;
+static VkDescriptorPool      g_ubo_pool  = VK_NULL_HANDLE;
 
 /* Shader modules */
 enum {
@@ -303,8 +359,10 @@ enum {
     VK_SH_ATEST_MT,
     VK_SH_COUNT
 };
-static VkShaderModule g_sm_vs_simple = VK_NULL_HANDLE;
-static VkShaderModule g_sm_vs_mt     = VK_NULL_HANDLE;
+static VkShaderModule g_sm_vs_simple    = VK_NULL_HANDLE;
+static VkShaderModule g_sm_vs_mt        = VK_NULL_HANDLE;
+static VkShaderModule g_sm_vs_raw_unlit = VK_NULL_HANDLE;
+static VkShaderModule g_sm_vs_raw_lit   = VK_NULL_HANDLE;
 static VkShaderModule g_sm_fs[VK_SH_COUNT];
 static VkShaderModule g_sm_vs_quad   = VK_NULL_HANDLE;
 static VkShaderModule g_sm_fs_quad   = VK_NULL_HANDLE;
@@ -322,6 +380,16 @@ typedef struct {
     VkBuffer         vbuf;
     VkDeviceMemory   vbuf_mem;
     void            *vbuf_mapped;
+    VkBuffer         raw_vbuf;
+    VkDeviceMemory   raw_vbuf_mem;
+    void            *raw_vbuf_mapped;
+    VkBuffer         raw_ibuf;
+    VkDeviceMemory   raw_ibuf_mem;
+    void            *raw_ibuf_mapped;
+    VkBuffer         raw_ubuf;
+    VkDeviceMemory   raw_ubuf_mem;
+    void            *raw_ubuf_mapped;
+    VkDescriptorSet  ubo_ds;
     VkDescriptorPool mt_pool;
 } vk_frame_res;
 
@@ -1028,42 +1096,54 @@ static VkStencilOp vk_map_stencil_op(int op) {
 
 static VkPipeline vk_get_pipeline(int sh_id, int blend_en, VkBlendOp bop,
                                   VkBlendFactor bsrc, VkBlendFactor bdst,
-                                  uint32_t cmask, int is_pp_target) {
+                                  uint32_t cmask, int is_pp_target, int raw_mode) {
     uint64_t key = ((uint64_t)sh_id) |
                    ((uint64_t)(blend_en ? 1 : 0) << 4) |
                    ((uint64_t)(bop & 7) << 5) |
                    ((uint64_t)(bsrc & 31) << 8) |
                    ((uint64_t)(bdst & 31) << 13) |
                    ((uint64_t)(cmask & 15) << 18) |
-                   ((uint64_t)(is_pp_target ? 1 : 0) << 22);
+                   ((uint64_t)(is_pp_target ? 1 : 0) << 22) |
+                   ((uint64_t)(raw_mode & 3) << 23);
     for (int i = 0; i < g_pipe_count; i++) {
         if (g_pipe_cache[i].key == key) return g_pipe_cache[i].pipe;
     }
 
-    int is_mt = (sh_id == VK_SH_MT || sh_id == VK_SH_ATEST_MT);
+    int is_mt = (!raw_mode && (sh_id == VK_SH_MT || sh_id == VK_SH_ATEST_MT));
     VkPipelineShaderStageCreateInfo stages[2];
     memset(stages, 0, sizeof(stages));
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = is_mt ? g_sm_vs_mt : g_sm_vs_simple;
+    stages[0].module = (raw_mode == 2) ? g_sm_vs_raw_lit :
+                       (raw_mode == 1) ? g_sm_vs_raw_unlit :
+                       (is_mt ? g_sm_vs_mt : g_sm_vs_simple);
     stages[0].pName = "main";
     stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = g_sm_fs[sh_id];
     stages[1].pName = "main";
 
-    VkVertexInputBindingDescription vbind = { 0, sizeof(vk_vert), VK_VERTEX_INPUT_RATE_VERTEX };
-    VkVertexInputAttributeDescription vattr[4] = {
+    VkVertexInputBindingDescription vbind = {
+        0, raw_mode ? (uint32_t)sizeof(vk_raw_vert) : (uint32_t)sizeof(vk_vert),
+        VK_VERTEX_INPUT_RATE_VERTEX
+    };
+    VkVertexInputAttributeDescription vattr_cpu[4] = {
         { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 },
         { 1, 0, VK_FORMAT_R8G8B8A8_UNORM,   12 },
         { 2, 0, VK_FORMAT_R32G32B32_SFLOAT, 16 },
         { 3, 0, VK_FORMAT_R32_SFLOAT,       28 },
     };
+    VkVertexInputAttributeDescription vattr_raw[4] = {
+        { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 },
+        { 1, 0, VK_FORMAT_R8G8B8A8_UNORM,   12 },
+        { 2, 0, VK_FORMAT_R32G32_SFLOAT,    16 },
+        { 3, 0, VK_FORMAT_R32G32B32_SFLOAT, 24 },
+    };
     VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     vi.vertexBindingDescriptionCount = 1;
     vi.pVertexBindingDescriptions = &vbind;
     vi.vertexAttributeDescriptionCount = 4;
-    vi.pVertexAttributeDescriptions = vattr;
+    vi.pVertexAttributeDescriptions = raw_mode ? vattr_raw : vattr_cpu;
 
     VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -1137,7 +1217,7 @@ static VkPipeline vk_get_pipeline(int sh_id, int blend_en, VkBlendOp bop,
     pci.pDepthStencilState = &ds;
     pci.pColorBlendState = &cb;
     pci.pDynamicState = &dyn;
-    pci.layout = is_mt ? g_pl_mt : g_pl_tex1;
+    pci.layout = raw_mode ? g_pl_raw : (is_mt ? g_pl_mt : g_pl_tex1);
 
     VkPipeline pipe = VK_NULL_HANDLE;
     if (p_vkCreateGraphicsPipelines(g_dev, g_vk_pcache, 1, &pci, NULL, &pipe) != VK_SUCCESS) {
@@ -1364,6 +1444,9 @@ static void vk_stage_push_cmd(uint8_t prim_topo, uint32_t first_vert, uint32_t v
         g_stage.cmd_count = 0u;
         g_stage.clut_bytes = 0u;
         g_stage.mt_count = 0u;
+        g_stage.raw_vert_count = 0u;
+        g_stage.raw_idx_count = 0u;
+        g_stage.raw_ubo_count = 0u;
     }
 
     psp_draw_state new_st = *st;
@@ -1459,7 +1542,7 @@ static void vk_stage_push_cmd(uint8_t prim_topo, uint32_t first_vert, uint32_t v
     /* Inline same-state and 14-slot multi-texture merging */
     if (!is_fmv_draw && (prim_topo == 0 || prim_topo == 1) && !new_st.clear && g_stage.cmd_count > 0u) {
         vk_cmd *prev = &g_stage.cmds[g_stage.cmd_count - 1u];
-        if (prev->prim_topo == prim_topo && !prev->st.clear &&
+        if (!prev->is_raw && prev->prim_topo == prim_topo && !prev->st.clear &&
             prev->target_addr == fb_addr &&
             prev->first_vert + prev->vert_count == first_vert) {
             vk_cmd tmp;
@@ -1788,7 +1871,7 @@ static void vk_stage_batch_multipass(vk_frame_list *fl) {
         const vk_cmd *c0 = &fl->cmds[i];
         int p = 0;
         uint32_t run_k = 0;
-        if (!c0->st.clear && c0->prim_topo == 0 && c0->mt_count == 0 &&
+        if (!c0->is_raw && !c0->st.clear && c0->prim_topo == 0 && c0->mt_count == 0 &&
             c0->st.ztest && c0->st.zwrite) {
             for (int cand_p = 4; cand_p >= 2 && p == 0; cand_p--) {
                 if (i + (uint32_t)(cand_p * 2) > n) continue;
@@ -1796,7 +1879,7 @@ static void vk_stage_batch_multipass(vk_frame_list *fl) {
                 uint32_t expect_v = c0->first_vert + c0->vert_count;
                 for (int q = 1; q < cand_p; q++) {
                     const vk_cmd *cq = &fl->cmds[i + (uint32_t)q];
-                    if (cq->first_vert != expect_v ||
+                    if (cq->is_raw || cq->first_vert != expect_v ||
                         cq->target_addr != c0->target_addr || cq->prim_topo != 0 ||
                         cq->mt_count != 0 ||
                         !cq->st.blend || !cq->st.ztest || cq->st.zfunc != c0->st.zfunc) {
@@ -2027,6 +2110,440 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
     }
 }
 
+#ifdef PSP_RENDER_HAS_DRAW_RAW
+static void vk_raw_vertex_offsets(uint32_t vtype, int *tex_off, int *col_off, int *nrm_off, int *pos_off) {
+    static const int tex_sz[4]  = { 0, 1, 2, 4 };
+    static const int col_sz[8]  = { 0, 0, 0, 0, 2, 2, 2, 4 };
+    static const int norm_sz[4] = { 0, 1, 2, 4 };
+    static const int pos_sz[4]  = { 0, 1, 2, 4 };
+    int off = 0;
+    int wt_fmt = (int)((vtype >> 9) & 3u);
+    int wt_cnt = wt_fmt ? ((int)((vtype >> 14) & 7u) + 1) : 0;
+    int ws = tex_sz[wt_fmt];
+    if (ws) { off = (off + ws - 1) & ~(ws - 1); off += ws * wt_cnt; }
+    int ts = tex_sz[vtype & 3u];
+    if (ts) { off = (off + ts - 1) & ~(ts - 1); *tex_off = off; off += ts * 2; } else *tex_off = -1;
+    int cs = col_sz[(vtype >> 2) & 7u];
+    if (cs) { off = (off + cs - 1) & ~(cs - 1); *col_off = off; off += cs; } else *col_off = -1;
+    int ns = norm_sz[(vtype >> 5) & 3u];
+    if (ns) { off = (off + ns - 1) & ~(ns - 1); *nrm_off = off; off += ns * 3; } else *nrm_off = -1;
+    int ps = pos_sz[(vtype >> 7) & 3u];
+    if (ps) { off = (off + ps - 1) & ~(ps - 1); *pos_off = off; } else *pos_off = -1;
+}
+
+static int vk_raw_aabb_outside(const float mvp[16], const float mn[3], const float mx[3]) {
+    uint8_t all_out = 0x3Fu;
+    for (int ci = 0; ci < 8; ci++) {
+        float x = (ci & 1) ? mx[0] : mn[0];
+        float y = (ci & 2) ? mx[1] : mn[1];
+        float z = (ci & 4) ? mx[2] : mn[2];
+        float cx = mvp[0]*x + mvp[4]*y + mvp[8]*z  + mvp[12];
+        float cy = mvp[1]*x + mvp[5]*y + mvp[9]*z  + mvp[13];
+        float cz = mvp[2]*x + mvp[6]*y + mvp[10]*z + mvp[14];
+        float cw = mvp[3]*x + mvp[7]*y + mvp[11]*z + mvp[15];
+        uint8_t code = 0;
+        if (cx < -cw) code |= 1;
+        if (cx >  cw) code |= 2;
+        if (cy < -cw) code |= 4;
+        if (cy >  cw) code |= 8;
+        if (cz < -cw) code |= 16;
+        if (cz >  cw) code |= 32;
+        all_out &= code;
+        if (!all_out) return 0;
+    }
+    return 1;
+}
+
+static inline uint32_t vk_unpack_col16(uint16_t px, int col_fmt) {
+    uint32_t r, g, b, a;
+    if (col_fmt == 4) { /* 5650 */
+        r = ((px & 0x1Fu) * 255u) / 31u;
+        g = (((px >> 5) & 0x3Fu) * 255u) / 63u;
+        b = (((px >> 11) & 0x1Fu) * 255u) / 31u;
+        a = 255u;
+    } else if (col_fmt == 5) { /* 5551 */
+        r = ((px & 0x1Fu) * 255u) / 31u;
+        g = (((px >> 5) & 0x1Fu) * 255u) / 31u;
+        b = (((px >> 10) & 0x1Fu) * 255u) / 31u;
+        a = (px & 0x8000u) ? 255u : 0u;
+    } else { /* 4444 */
+        r = (px & 0xFu) * 17u;
+        g = ((px >> 4) & 0xFu) * 17u;
+        b = ((px >> 8) & 0xFu) * 17u;
+        a = ((px >> 12) & 0xFu) * 17u;
+    }
+    return (a << 24) | (b << 16) | (g << 8) | r;
+}
+
+static int vk_ensure_raw_verts(vk_frame_list *fl, uint32_t add) {
+    uint32_t need = fl->raw_vert_count + add;
+    if (need <= fl->raw_vert_cap) return 1;
+    uint32_t ncap = fl->raw_vert_cap ? fl->raw_vert_cap * 2u : 32768u;
+    while (ncap < need) ncap *= 2u;
+    vk_raw_vert *p = (vk_raw_vert *)realloc(fl->raw_verts, (size_t)ncap * sizeof(*p));
+    if (!p) return 0;
+    fl->raw_verts = p; fl->raw_vert_cap = ncap;
+    return 1;
+}
+
+static int vk_ensure_raw_idxs(vk_frame_list *fl, uint32_t add) {
+    uint32_t need = fl->raw_idx_count + add;
+    if (need <= fl->raw_idx_cap) return 1;
+    uint32_t ncap = fl->raw_idx_cap ? fl->raw_idx_cap * 2u : 65536u;
+    while (ncap < need) ncap *= 2u;
+    uint16_t *p = (uint16_t *)realloc(fl->raw_idxs, (size_t)ncap * sizeof(*p));
+    if (!p) return 0;
+    fl->raw_idxs = p; fl->raw_idx_cap = ncap;
+    return 1;
+}
+
+static void vk_fill_raw_ubo(vk_raw_ubo *u, const psp_xform_state *xf, const psp_draw_state *st, uint32_t vtype) {
+    memset(u, 0, sizeof(*u));
+    int pfmt = (int)((vtype >> 7) & 3u);
+    int nfmt = (int)((vtype >> 5) & 3u);
+    float pscale = (pfmt == 1) ? (1.0f / 128.0f) : (pfmt == 2) ? (1.0f / 32768.0f) : 1.0f;
+    float nscale = (nfmt == 1) ? (1.0f / 128.0f) : (nfmt == 2) ? (1.0f / 32768.0f) : 1.0f;
+    memcpy(u->mvp, xf->ndc_mvp, 64);
+    memcpy(u->wv_z, xf->wv_z, 16);
+    u->uv_xform[0] = xf->u_scale; u->uv_xform[1] = xf->u_off;
+    u->uv_xform[2] = xf->v_scale; u->uv_xform[3] = xf->v_off;
+    u->scales_fog[0] = pscale; u->scales_fog[1] = nscale;
+    u->scales_fog[2] = st->fog_far; u->scales_fog[3] = st->fog_dist;
+    u->modes[0] = (!st->clear && st->fog_enable) ? 1 : 0;
+    u->modes[1] = xf->tex_map_mode;
+    u->modes[2] = xf->tex_proj_mode;
+    u->modes[3] = xf->cmat;
+    u->world_c0[0] = xf->world[0]; u->world_c0[1] = xf->world[1]; u->world_c0[2] = xf->world[2]; u->world_c0[3] = xf->world[9];
+    u->world_c1[0] = xf->world[3]; u->world_c1[1] = xf->world[4]; u->world_c1[2] = xf->world[5]; u->world_c1[3] = xf->world[10];
+    u->world_c2[0] = xf->world[6]; u->world_c2[1] = xf->world[7]; u->world_c2[2] = xf->world[8]; u->world_c2[3] = xf->world[11];
+    if (xf->tex_map_mode == 1) {
+        const float *tm = xf->tmat;
+        u->tmat[0] = tm[0]; u->tmat[1] = tm[3]; u->tmat[2] = tm[6]; u->tmat[3] = tm[9];
+        u->tmat[4] = tm[1]; u->tmat[5] = tm[4]; u->tmat[6] = tm[7]; u->tmat[7] = tm[10];
+        u->tmat[8] = tm[2]; u->tmat[9] = tm[5]; u->tmat[10] = tm[8]; u->tmat[11] = tm[11];
+    }
+    u->env_lu[0] = xf->env_lu[0]; u->env_lu[1] = xf->env_lu[1]; u->env_lu[2] = xf->env_lu[2]; u->env_lu[3] = xf->rnorm ? 1.0f : 0.0f;
+    u->env_lv[0] = xf->env_lv[0]; u->env_lv[1] = xf->env_lv[1]; u->env_lv[2] = xf->env_lv[2]; u->env_lv[3] = xf->spow;
+    if (xf->lt_enable) {
+        u->mat_emis[0] = (float)(xf->emissive & 0xFFu) / 255.0f;
+        u->mat_emis[1] = (float)((xf->emissive >> 8) & 0xFFu) / 255.0f;
+        u->mat_emis[2] = (float)((xf->emissive >> 16) & 0xFFu) / 255.0f;
+        u->mat_emis[3] = (float)((xf->emissive >> 24) & 0xFFu) / 255.0f;
+        u->mat_amb[0]  = (float)(xf->material & 0xFFu) / 255.0f;
+        u->mat_amb[1]  = (float)((xf->material >> 8) & 0xFFu) / 255.0f;
+        u->mat_amb[2]  = (float)((xf->material >> 16) & 0xFFu) / 255.0f;
+        u->mat_amb[3]  = (float)((xf->material >> 24) & 0xFFu) / 255.0f;
+        u->mat_diff[0] = (float)(xf->diffuse & 0xFFu) / 255.0f;
+        u->mat_diff[1] = (float)((xf->diffuse >> 8) & 0xFFu) / 255.0f;
+        u->mat_diff[2] = (float)((xf->diffuse >> 16) & 0xFFu) / 255.0f;
+        u->mat_diff[3] = 1.0f;
+        u->mat_spec[0] = (float)(xf->specular & 0xFFu) / 255.0f;
+        u->mat_spec[1] = (float)((xf->specular >> 8) & 0xFFu) / 255.0f;
+        u->mat_spec[2] = (float)((xf->specular >> 16) & 0xFFu) / 255.0f;
+        u->mat_spec[3] = 1.0f;
+        u->lt_global_amb[0] = (float)(xf->ambient & 0xFFu) / 255.0f;
+        u->lt_global_amb[1] = (float)((xf->ambient >> 8) & 0xFFu) / 255.0f;
+        u->lt_global_amb[2] = (float)((xf->ambient >> 16) & 0xFFu) / 255.0f;
+        for (int li = 0; li < 4; li++) {
+            u->lt_on[li] = xf->lt_on[li];
+            u->lt_type[li] = xf->lt_type[li];
+            u->lt_comp[li] = xf->lt_comp[li];
+            u->lt_pos[li * 4 + 0] = xf->lt_pos[li][0];
+            u->lt_pos[li * 4 + 1] = xf->lt_pos[li][1];
+            u->lt_pos[li * 4 + 2] = xf->lt_pos[li][2];
+            u->lt_pos[li * 4 + 3] = xf->lt_spot_exp[li];
+            u->lt_dir[li * 4 + 0] = xf->lt_dir[li][0];
+            u->lt_dir[li * 4 + 1] = xf->lt_dir[li][1];
+            u->lt_dir[li * 4 + 2] = xf->lt_dir[li][2];
+            u->lt_dir[li * 4 + 3] = xf->lt_spot_cut[li];
+            u->lt_att[li * 4 + 0] = xf->lt_att[li][0];
+            u->lt_att[li * 4 + 1] = xf->lt_att[li][1];
+            u->lt_att[li * 4 + 2] = xf->lt_att[li][2];
+            for (int ch = 0; ch < 3; ch++) {
+                u->lt_amb[li * 4 + ch]  = (float)((xf->lt_col[li][0] >> (ch * 8)) & 0xFFu) / 255.0f;
+                u->lt_diff[li * 4 + ch] = (float)((xf->lt_col[li][1] >> (ch * 8)) & 0xFFu) / 255.0f;
+                u->lt_spec[li * 4 + ch] = (float)((xf->lt_col[li][2] >> (ch * 8)) & 0xFFu) / 255.0f;
+            }
+        }
+    }
+}
+
+static void vk_draw_raw(int prim, const void *vdata, const void *idata,
+                        uint32_t count, int stride, uint32_t vtype, int isz,
+                        const psp_xform_state *xf, const psp_draw_state *st) {
+    if (!vdata || count == 0 || stride <= 0 || !xf || !st) return;
+    vk_stage_worker_drain();
+
+    uint8_t topo = 0;
+    uint32_t out_idx_count = 0;
+    switch (prim) {
+    case PSP_PRIM_POINTS:         topo = 2; out_idx_count = count; break;
+    case PSP_PRIM_LINES:          topo = 1; out_idx_count = count & ~1u; break;
+    case PSP_PRIM_LINE_STRIP:     topo = 1; out_idx_count = (count >= 2u) ? (count - 1u) * 2u : 0u; break;
+    case PSP_PRIM_TRIANGLES:      topo = 0; out_idx_count = (count / 3u) * 3u; break;
+    case PSP_PRIM_TRIANGLE_STRIP: topo = 0; out_idx_count = (count >= 3u) ? (count - 2u) * 3u : 0u; break;
+    case PSP_PRIM_TRIANGLE_FAN:   topo = 0; out_idx_count = (count >= 3u) ? (count - 2u) * 3u : 0u; break;
+    default: return;
+    }
+    if (out_idx_count == 0) return;
+
+    uint32_t nverts = count;
+    if (isz > 0) {
+        if (!idata) return;
+        uint32_t max_idx = 0;
+#ifdef PSP_XFORM_HAS_RAW_NVERTS
+        if (xf->raw_nverts > 0u) {
+            max_idx = xf->raw_nverts - 1u;
+        } else
+#endif
+        if (isz == 1) {
+            const uint8_t *ip = (const uint8_t *)idata;
+            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
+        } else if (isz == 2) {
+            const uint16_t *ip = (const uint16_t *)idata;
+            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
+        } else {
+            const uint32_t *ip = (const uint32_t *)idata;
+            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
+        }
+        nverts = max_idx + 1u;
+    }
+    if (nverts > 65535u) return;
+
+    int to, co, no, po;
+    vk_raw_vertex_offsets(vtype, &to, &co, &no, &po);
+    if (po < 0) return;
+    int pfmt = (int)((vtype >> 7) & 3u);
+    int cfmt = (int)((vtype >> 2) & 7u);
+    int tfmt = (int)(vtype & 3u);
+    int nfmt = (int)((vtype >> 5) & 3u);
+
+    /* 16-slot raw vertex cache: unpack each shared vertex buffer only once per frame! */
+    #define VK_RAW_VCACHE_SLOTS 16
+    static struct {
+        const void *vdata;
+        uint32_t    nverts, vtype, mat, vbase;
+        int         stride;
+        float       mn[3], mx[3];
+    } s_rvcache[VK_RAW_VCACHE_SLOTS];
+    static int s_rvcache_next = 0;
+    if (g_stage.raw_vert_count == 0u) {
+        memset(s_rvcache, 0, sizeof(s_rvcache));
+        s_rvcache_next = 0;
+    }
+
+    uint32_t mat_key = (cfmt == 0) ? xf->material : 0u;
+    uint32_t vbase = 0;
+    int hit = 0;
+    float mn[3], mx[3];
+    for (int ci = 0; ci < VK_RAW_VCACHE_SLOTS; ci++) {
+        if (s_rvcache[ci].vdata == vdata && s_rvcache[ci].nverts >= nverts &&
+            s_rvcache[ci].vtype == vtype && s_rvcache[ci].stride == stride &&
+            s_rvcache[ci].mat == mat_key) {
+            vbase = s_rvcache[ci].vbase;
+            memcpy(mn, s_rvcache[ci].mn, sizeof(mn));
+            memcpy(mx, s_rvcache[ci].mx, sizeof(mx));
+            hit = 1;
+            break;
+        }
+    }
+    if (!hit) {
+        if (!vk_ensure_raw_verts(&g_stage, nverts)) return;
+        vbase = g_stage.raw_vert_count;
+        vk_raw_vert *dst = &g_stage.raw_verts[vbase];
+        const uint8_t *src_base = (const uint8_t *)vdata;
+        mn[0] = mn[1] = mn[2] =  3.0e38f;
+        mx[0] = mx[1] = mx[2] = -3.0e38f;
+        for (uint32_t k = 0; k < nverts; k++) {
+            const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
+            float px, py, pz;
+            if (pfmt == 1) {
+                const int8_t *q = (const int8_t *)(vp + po);
+                px = (float)q[0]; py = (float)q[1]; pz = (float)q[2];
+            } else if (pfmt == 2) {
+                int16_t q[3]; memcpy(q, vp + po, 6);
+                px = (float)q[0]; py = (float)q[1]; pz = (float)q[2];
+            } else {
+                float q[3]; memcpy(q, vp + po, 12);
+                px = q[0]; py = q[1]; pz = q[2];
+            }
+            dst[k].x = px; dst[k].y = py; dst[k].z = pz;
+            if (px < mn[0]) mn[0] = px; if (px > mx[0]) mx[0] = px;
+            if (py < mn[1]) mn[1] = py; if (py > mx[1]) mx[1] = py;
+            if (pz < mn[2]) mn[2] = pz; if (pz > mx[2]) mx[2] = pz;
+
+            if (cfmt == 7) {
+                memcpy(&dst[k].rgba, vp + co, 4);
+            } else if (cfmt >= 4 && cfmt <= 6) {
+                uint16_t px16; memcpy(&px16, vp + co, 2);
+                dst[k].rgba = vk_unpack_col16(px16, cfmt);
+            } else {
+                dst[k].rgba = xf->material;
+            }
+
+            if (tfmt == 1) {
+                const uint8_t *q = vp + to;
+                dst[k].u = (float)q[0]; dst[k].v = (float)q[1];
+            } else if (tfmt == 2) {
+                uint16_t q[2]; memcpy(q, vp + to, 4);
+                dst[k].u = (float)q[0]; dst[k].v = (float)q[1];
+            } else if (tfmt == 3) {
+                float q[2]; memcpy(q, vp + to, 8);
+                dst[k].u = q[0]; dst[k].v = q[1];
+            } else {
+                dst[k].u = 0.0f; dst[k].v = 0.0f;
+            }
+
+            if (nfmt == 1) {
+                const int8_t *q = (const int8_t *)(vp + no);
+                dst[k].nx = (float)q[0]; dst[k].ny = (float)q[1]; dst[k].nz = (float)q[2];
+            } else if (nfmt == 2) {
+                int16_t q[3]; memcpy(q, vp + no, 6);
+                dst[k].nx = (float)q[0]; dst[k].ny = (float)q[1]; dst[k].nz = (float)q[2];
+            } else if (nfmt == 3) {
+                float q[3]; memcpy(q, vp + no, 12);
+                dst[k].nx = q[0]; dst[k].ny = q[1]; dst[k].nz = q[2];
+            } else {
+                dst[k].nx = 0.0f; dst[k].ny = 0.0f; dst[k].nz = 1.0f;
+            }
+        }
+        g_stage.raw_vert_count += nverts;
+        s_rvcache[s_rvcache_next].vdata = vdata;
+        s_rvcache[s_rvcache_next].nverts = nverts;
+        s_rvcache[s_rvcache_next].vtype = vtype;
+        s_rvcache[s_rvcache_next].stride = stride;
+        s_rvcache[s_rvcache_next].mat = mat_key;
+        s_rvcache[s_rvcache_next].vbase = vbase;
+        memcpy(s_rvcache[s_rvcache_next].mn, mn, sizeof(mn));
+        memcpy(s_rvcache[s_rvcache_next].mx, mx, sizeof(mx));
+        s_rvcache_next = (s_rvcache_next + 1) % VK_RAW_VCACHE_SLOTS;
+    }
+
+    if (!st->clear && vk_raw_aabb_outside(xf->ndc_mvp, mn, mx)) return;
+
+    /* Build 16-bit index slice */
+    if (!vk_ensure_raw_idxs(&g_stage, out_idx_count)) return;
+    uint32_t first_idx = g_stage.raw_idx_count;
+    uint16_t *idst = &g_stage.raw_idxs[first_idx];
+    #define RD_IDX(k) ((isz == 0) ? (uint16_t)(k) : (isz == 1) ? (uint16_t)((const uint8_t *)idata)[k] : \
+                       (isz == 2) ? ((const uint16_t *)idata)[k] : (uint16_t)((const uint32_t *)idata)[k])
+    if (prim == PSP_PRIM_TRIANGLES) {
+        if (isz == 2) {
+            memcpy(idst, idata, (size_t)out_idx_count * 2u);
+        } else {
+            for (uint32_t k = 0; k < out_idx_count; k++) idst[k] = RD_IDX(k);
+        }
+    } else if (prim == PSP_PRIM_TRIANGLE_STRIP) {
+        uint16_t *p = idst;
+        for (uint32_t k = 0; k + 2u < count; k++) {
+            uint16_t a = RD_IDX(k), b = RD_IDX(k + 1u), c = RD_IDX(k + 2u);
+            if (k & 1u) { p[0] = b; p[1] = a; p[2] = c; }
+            else        { p[0] = a; p[1] = b; p[2] = c; }
+            p += 3;
+        }
+    } else if (prim == PSP_PRIM_TRIANGLE_FAN) {
+        uint16_t *p = idst;
+        uint16_t v0 = RD_IDX(0);
+        for (uint32_t k = 1u; k + 1u < count; k++) {
+            p[0] = v0; p[1] = RD_IDX(k); p[2] = RD_IDX(k + 1u);
+            p += 3;
+        }
+    } else if (prim == PSP_PRIM_LINE_STRIP) {
+        uint16_t *p = idst;
+        for (uint32_t k = 0; k + 1u < count; k++) {
+            p[0] = RD_IDX(k); p[1] = RD_IDX(k + 1u);
+            p += 2;
+        }
+    } else {
+        for (uint32_t k = 0; k < out_idx_count; k++) idst[k] = RD_IDX(k);
+    }
+    #undef RD_IDX
+    g_stage.raw_idx_count += out_idx_count;
+
+    /* Pack & deduplicate UBO */
+    vk_raw_ubo ubo_tmp;
+    vk_fill_raw_ubo(&ubo_tmp, xf, st, vtype);
+    uint16_t xidx = 0;
+    if (g_stage.raw_ubo_count > 0 &&
+        memcmp(&g_stage.raw_ubos[g_stage.raw_ubo_count - 1u], &ubo_tmp, sizeof(ubo_tmp)) == 0) {
+        xidx = (uint16_t)(g_stage.raw_ubo_count - 1u);
+    } else {
+        if (g_stage.raw_ubo_count >= VK_RAW_UBO_MAX) return;
+        if (g_stage.raw_ubo_count >= g_stage.raw_ubo_cap) {
+            uint32_t ncap = g_stage.raw_ubo_cap ? g_stage.raw_ubo_cap * 2u : 512u;
+            if (ncap > VK_RAW_UBO_MAX) ncap = VK_RAW_UBO_MAX;
+            vk_raw_ubo *up = (vk_raw_ubo *)realloc(g_stage.raw_ubos, (size_t)ncap * sizeof(*up));
+            if (!up) return;
+            g_stage.raw_ubos = up; g_stage.raw_ubo_cap = ncap;
+        }
+        xidx = (uint16_t)g_stage.raw_ubo_count++;
+        g_stage.raw_ubos[xidx] = ubo_tmp;
+    }
+
+    /* Texture & CLUT snapshot (same as vk_stage_push_cmd) */
+    psp_draw_state new_st = *st;
+    new_st.clut = NULL;
+    if (!new_st.tex_enable) {
+        new_st.tex_addr = 0; new_st.tex_w = 0; new_st.tex_h = 0; new_st.tex_bw = 0;
+        new_st.tex_fmt = 0; new_st.tex_swizzle = 0;
+        new_st.tex_clamp_u = 0; new_st.tex_clamp_v = 0;
+    }
+    uint32_t cmd_data_hash = 0;
+    if (new_st.tex_enable && new_st.tex_addr) {
+        uint32_t tphys = new_st.tex_addr & 0x1FFFFFFFu;
+        if (tphys >= 0x08000000u) {
+            cmd_data_hash = hash_tex_sample(new_st.tex_addr, new_st.tex_w, new_st.tex_h, new_st.tex_bw, new_st.tex_fmt);
+        }
+    }
+    uint32_t cmd_clut_offset = UINT32_MAX, cmd_clut_len = 0, cmd_clut_hash = 0;
+    if (new_st.tex_enable && st->clut &&
+        (new_st.tex_fmt == PSP_TPSM_T4 || new_st.tex_fmt == PSP_TPSM_T8 ||
+         new_st.tex_fmt == PSP_TPSM_T16 || new_st.tex_fmt == PSP_TPSM_T32)) {
+        uint32_t clut_sz = 1024u;
+        if (g_stage.clut_bytes + clut_sz > g_stage.clut_cap) {
+            uint32_t ncap = g_stage.clut_cap ? g_stage.clut_cap * 2u : 65536u;
+            while (ncap < g_stage.clut_bytes + clut_sz) ncap *= 2u;
+            uint8_t *cp = (uint8_t *)realloc(g_stage.cluts, ncap);
+            if (cp) { g_stage.cluts = cp; g_stage.clut_cap = ncap; }
+        }
+        if (g_stage.clut_bytes + clut_sz <= g_stage.clut_cap) {
+            memcpy(g_stage.cluts + g_stage.clut_bytes, st->clut, clut_sz);
+            cmd_clut_offset = g_stage.clut_bytes;
+            cmd_clut_len = clut_sz;
+            uint32_t esz = (new_st.clut_fmt == 3) ? 4u : 2u;
+            uint32_t off = ((uint32_t)new_st.clut_start << 4) * esz;
+            uint32_t hlen = (new_st.tex_fmt == PSP_TPSM_T4) ? (16u * esz) : (((uint32_t)new_st.clut_mask + 1u) * esz);
+            if (off >= clut_sz) { off = 0u; hlen = clut_sz; }
+            else if (off + hlen > clut_sz) { hlen = clut_sz - off; }
+            cmd_clut_hash = fnv1a_32(st->clut + off, hlen);
+            g_stage.clut_bytes += clut_sz;
+        }
+    }
+
+    if (g_stage.cmd_count >= g_stage.cmd_cap) {
+        uint32_t ncap = g_stage.cmd_cap ? g_stage.cmd_cap * 2u : 1024u;
+        vk_cmd *p = (vk_cmd *)realloc(g_stage.cmds, (size_t)ncap * sizeof(*p));
+        if (!p) return;
+        g_stage.cmds = p; g_stage.cmd_cap = ncap;
+    }
+    vk_cmd *cmd = &g_stage.cmds[g_stage.cmd_count++];
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->target_addr = g_fb_addr;
+    cmd->prim_topo = topo;
+    cmd->vert_count = out_idx_count;
+    cmd->st = new_st;
+    cmd->clut_offset = cmd_clut_offset;
+    cmd->clut_len = cmd_clut_len;
+    cmd->clut_hash = cmd_clut_hash;
+    cmd->data_hash = cmd_data_hash;
+    cmd->is_raw = 1;
+    cmd->raw_lit = xf->lt_enable ? 1 : 0;
+    cmd->xform_idx = xidx;
+    cmd->raw_vbase = vbase;
+    cmd->raw_first_idx = first_idx;
+}
+#endif
+
 static void vk_set_target(uint32_t addr, uint32_t stride, int fmt) {
     g_fb_addr = addr;
     g_fb_stride = stride;
@@ -2051,7 +2568,7 @@ static void vk_present(void) {
     uint32_t disp_addr = psp_display_framebuffer();
     uint32_t fb_addr = disp_addr ? disp_addr : g_fb_addr;
     uint32_t frame_draws = g_stage.cmd_count;
-    uint32_t frame_verts = g_stage.vert_count;
+    uint32_t frame_verts = g_stage.vert_count + g_stage.raw_vert_count;
 
     if (g_stage.cmd_count > 0) {
         g_ever_had_ge_draws = 1;
@@ -2073,6 +2590,9 @@ static void vk_present(void) {
         g_stage.vert_count = 0;
         g_stage.clut_bytes = 0;
         g_stage.mt_count = 0;
+        g_stage.raw_vert_count = 0;
+        g_stage.raw_idx_count = 0;
+        g_stage.raw_ubo_count = 0;
     } else if (!g_ever_had_ge_draws) {
         uint32_t stride = (uint32_t)psp_display_fb_width();
         int fmt = psp_display_fb_format();
@@ -2190,10 +2710,19 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
     g_gp_fbo_cnt = 0; g_gp_pipe_cnt = 0;
     g_gp_sh_t1 = 0; g_gp_sh_mt = 0; g_gp_sh_nt = 0; g_gp_sh_at = 0;
 
-    /* 1. Copy vertices straight into persistently mapped GPU vertex buffer. */
+    /* 1. Copy vertices (CPU-staged + raw GPU T&L) into persistently mapped GPU buffers. */
     uint32_t vbytes = fl->vert_count * (uint32_t)sizeof(vk_vert);
     if (vbytes > VK_VBUF_BYTES) vbytes = VK_VBUF_BYTES;
     if (vbytes > 0) memcpy(fr->vbuf_mapped, fl->verts, vbytes);
+    uint32_t rvbytes = fl->raw_vert_count * (uint32_t)sizeof(vk_raw_vert);
+    if (rvbytes > VK_RAW_VBUF_BYTES) rvbytes = VK_RAW_VBUF_BYTES;
+    if (rvbytes > 0) memcpy(fr->raw_vbuf_mapped, fl->raw_verts, rvbytes);
+    uint32_t ribytes = fl->raw_idx_count * (uint32_t)sizeof(uint16_t);
+    if (ribytes > VK_RAW_IBUF_BYTES) ribytes = VK_RAW_IBUF_BYTES;
+    if (ribytes > 0) memcpy(fr->raw_ibuf_mapped, fl->raw_idxs, ribytes);
+    uint32_t rubytes = fl->raw_ubo_count * (uint32_t)sizeof(vk_raw_ubo);
+    if (rubytes > VK_RAW_UBO_MAX * (uint32_t)sizeof(vk_raw_ubo)) rubytes = VK_RAW_UBO_MAX * (uint32_t)sizeof(vk_raw_ubo);
+    if (rubytes > 0) memcpy(fr->raw_ubuf_mapped, fl->raw_ubos, rubytes);
     uint64_t gp_t1 = g_gpu_prof_en ? vk_now_us() : 0;
 
     /* 2. Reset per-frame staging offset & mt descriptor pool. */
@@ -2325,7 +2854,9 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
 
     VkPipeline cur_pipe = VK_NULL_HANDLE;
     VkDescriptorSet cur_ds = VK_NULL_HANDLE;
-    int cur_is_mt = -1;
+    int cur_layout_kind = -1; /* 0=tex1, 1=mt, 2=raw */
+    int cur_vb_raw = -1;
+    uint32_t cur_ubo_idx = UINT32_MAX;
     int c_sx0 = -1, c_sy0 = -1, c_sw = -1, c_sh = -1;
     int c_ztest = -1, c_zwrite = -1, c_zfunc = -1;
     int c_cull = -1, c_cdir = -1, c_topo = -1;
@@ -2489,7 +3020,8 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                     cur_fbo->has_ge_draws = 1;
                     in_pass = 1;
                     p_vkCmdBindVertexBuffers(cmd, 0, 1, &fr->vbuf, &vb_off);
-                    cur_pipe = VK_NULL_HANDLE; cur_ds = VK_NULL_HANDLE; cur_is_mt = -1;
+                    cur_pipe = VK_NULL_HANDLE; cur_ds = VK_NULL_HANDLE; cur_layout_kind = -1;
+                    cur_vb_raw = 0; cur_ubo_idx = UINT32_MAX;
                     c_sx0 = -1; c_ztest = -1; c_zwrite = -1; c_zfunc = -1;
                     c_cull = -1; c_cdir = -1; c_topo = -1;
                     c_sten = -1; c_sfunc = -1; c_smask = -1; c_sref = -1;
@@ -2517,7 +3049,8 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 vk_begin_fbo_pass(cmd, cur_fbo, do_clr_c, clr_rgba, do_clr_d, clr_z, do_clr_s, discard_z, 0);
                 in_pass = 1;
                 p_vkCmdBindVertexBuffers(cmd, 0, 1, &fr->vbuf, &vb_off);
-                cur_pipe = VK_NULL_HANDLE; cur_ds = VK_NULL_HANDLE; cur_is_mt = -1;
+                cur_pipe = VK_NULL_HANDLE; cur_ds = VK_NULL_HANDLE; cur_layout_kind = -1;
+                cur_vb_raw = 0; cur_ubo_idx = UINT32_MAX;
                 c_sx0 = -1; c_ztest = -1; c_zwrite = -1; c_zfunc = -1;
                 c_cull = -1; c_cdir = -1; c_topo = -1;
                 c_sten = -1; c_sfunc = -1; c_smask = -1; c_sref = -1;
@@ -2567,7 +3100,8 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                     ((st->mask_alpha != 0xFFu) ? 8u : 0u);
         }
 
-        VkPipeline pipe = vk_get_pipeline(sh_id, blend_en, bop, bsrc, bdst, cmask, cur_fbo->is_pp);
+        int raw_mode = c->is_raw ? (c->raw_lit ? 2 : 1) : 0;
+        VkPipeline pipe = vk_get_pipeline(sh_id, blend_en, bop, bsrc, bdst, cmask, cur_fbo->is_pp, raw_mode);
         if (!pipe) continue;
         if (pipe != cur_pipe) {
             p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
@@ -2614,13 +3148,17 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             c_topo = (int)c->prim_topo;
         }
 
-        /* Dynamic cull mode: backface culling is already performed accurately in
-         * 2D screen space by vk_tri_culled_2d() (matching render_gles.c), and our
-         * Vulkan vertex shader flips Y (-a_pos.y), so keep GPU culling disabled. */
-        if (c_cull != 0) {
-            p_vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
-            p_vkCmdSetFrontFace(cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
-            c_cull = 0;
+        /* Dynamic cull mode:
+         * - CPU-staged draws are already culled in 2D by vk_tri_culled_2d -> CULL_NONE.
+         * - Raw GPU T&L draws use Mali-G31 hardware culling (with FrontFace flipped for Vulkan -clip.y). */
+        int want_cull = (c->is_raw && !st->clear && st->cull_enable) ? 1 : 0;
+        if (want_cull != c_cull || (want_cull && st->cull_dir != c_cdir)) {
+            p_vkCmdSetCullMode(cmd, want_cull ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
+            if (want_cull) {
+                p_vkCmdSetFrontFace(cmd, st->cull_dir ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
+                c_cdir = st->cull_dir;
+            }
+            c_cull = want_cull;
         }
 
         /* Dynamic depth & stencil */
@@ -2656,12 +3194,15 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             }
         }
 
-        /* Bind texture descriptor set (invalidate on incompatible PipelineLayout switch!) */
-        int is_mt = (sh_id == VK_SH_MT || sh_id == VK_SH_ATEST_MT);
-        if (is_mt != cur_is_mt) {
+        /* Bind texture & UBO descriptor sets (invalidate on incompatible PipelineLayout switch!) */
+        int is_mt = (!c->is_raw && (sh_id == VK_SH_MT || sh_id == VK_SH_ATEST_MT));
+        int layout_kind = c->is_raw ? 2 : (is_mt ? 1 : 0);
+        VkPipelineLayout active_pl = c->is_raw ? g_pl_raw : (is_mt ? g_pl_mt : g_pl_tex1);
+        if (layout_kind != cur_layout_kind) {
             cur_ds = VK_NULL_HANDLE;
+            cur_ubo_idx = UINT32_MAX;
             c_pc_valid = 0;
-            cur_is_mt = is_mt;
+            cur_layout_kind = layout_kind;
         }
         if (sh_id != VK_SH_NOTEX) {
             VkDescriptorSet ds = s_cmd_ds[i];
@@ -2675,9 +3216,15 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             }
             if (ds != cur_ds) {
                 p_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                          is_mt ? g_pl_mt : g_pl_tex1, 0, 1, &ds, 0, NULL);
+                                          active_pl, 0, 1, &ds, 0, NULL);
                 cur_ds = ds;
             }
+        }
+        if (c->is_raw && c->xform_idx != cur_ubo_idx) {
+            uint32_t dyn_off = (uint32_t)c->xform_idx * (uint32_t)sizeof(vk_raw_ubo);
+            p_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                      g_pl_raw, 1, 1, &fr->ubo_ds, 1, &dyn_off);
+            cur_ubo_idx = c->xform_idx;
         }
 
         /* 64-byte Push Constants (only when changed!) */
@@ -2705,14 +3252,26 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         pc.flags[3] = eff_atest ? ((st->atest_func & 7) | ((st->atest_ref & 255) << 8) | ((st->atest_mask & 255) << 16)) : 1;
 
         if (!c_pc_valid || memcmp(&pc, &c_pc, sizeof(pc)) != 0) {
-            int is_mt = (sh_id == VK_SH_MT || sh_id == VK_SH_ATEST_MT);
-            p_vkCmdPushConstants(cmd, is_mt ? g_pl_mt : g_pl_tex1,
+            p_vkCmdPushConstants(cmd, active_pl,
                                  VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
             c_pc = pc;
             c_pc_valid = 1;
         }
 
-        p_vkCmdDraw(cmd, c->vert_count, 1, c->first_vert, 0);
+        if (c->is_raw) {
+            if (cur_vb_raw != 1) {
+                p_vkCmdBindVertexBuffers(cmd, 0, 1, &fr->raw_vbuf, &vb_off);
+                p_vkCmdBindIndexBuffer(cmd, fr->raw_ibuf, 0, VK_INDEX_TYPE_UINT16);
+                cur_vb_raw = 1;
+            }
+            p_vkCmdDrawIndexed(cmd, c->vert_count, 1, c->raw_first_idx, (int32_t)c->raw_vbase, 0);
+        } else {
+            if (cur_vb_raw != 0) {
+                p_vkCmdBindVertexBuffers(cmd, 0, 1, &fr->vbuf, &vb_off);
+                cur_vb_raw = 0;
+            }
+            p_vkCmdDraw(cmd, c->vert_count, 1, c->first_vert, 0);
+        }
         cur_fbo->has_ge_draws = 1;
         g_last_fbo = cur_fbo;
     }
@@ -2872,6 +3431,12 @@ static void vk_shutdown(void) {
             if (g_frames[i].cmd_pool) p_vkDestroyCommandPool(g_dev, g_frames[i].cmd_pool, NULL);
             if (g_frames[i].vbuf) p_vkDestroyBuffer(g_dev, g_frames[i].vbuf, NULL);
             if (g_frames[i].vbuf_mem) p_vkFreeMemory(g_dev, g_frames[i].vbuf_mem, NULL);
+            if (g_frames[i].raw_vbuf) p_vkDestroyBuffer(g_dev, g_frames[i].raw_vbuf, NULL);
+            if (g_frames[i].raw_vbuf_mem) p_vkFreeMemory(g_dev, g_frames[i].raw_vbuf_mem, NULL);
+            if (g_frames[i].raw_ibuf) p_vkDestroyBuffer(g_dev, g_frames[i].raw_ibuf, NULL);
+            if (g_frames[i].raw_ibuf_mem) p_vkFreeMemory(g_dev, g_frames[i].raw_ibuf_mem, NULL);
+            if (g_frames[i].raw_ubuf) p_vkDestroyBuffer(g_dev, g_frames[i].raw_ubuf, NULL);
+            if (g_frames[i].raw_ubuf_mem) p_vkFreeMemory(g_dev, g_frames[i].raw_ubuf_mem, NULL);
             if (g_frames[i].mt_pool) p_vkDestroyDescriptorPool(g_dev, g_frames[i].mt_pool, NULL);
         }
         p_vkDestroyDevice(g_dev, NULL);
@@ -2886,6 +3451,9 @@ static void vk_shutdown(void) {
 }
 
 static int vk_init(int w, int h) {
+#ifdef PSP_RENDER_HAS_DRAW_RAW
+    if (!getenv("MC3_GPU_TL")) psp_render_vulkan.draw_raw = NULL;
+#endif
     if (SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) != 0) {
         fprintf(stderr, "vk: SDL_InitSubSystem failed: %s\n", SDL_GetError());
         return -1;
@@ -3075,6 +3643,11 @@ static int vk_init(int w, int h) {
         cim.bindingCount = 1; cim.pBindings = &bm;
         p_vkCreateDescriptorSetLayout(g_dev, &cim, NULL, &g_dsl_mt);
 
+        VkDescriptorSetLayoutBinding bu = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL };
+        VkDescriptorSetLayoutCreateInfo ciu = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+        ciu.bindingCount = 1; ciu.pBindings = &bu;
+        p_vkCreateDescriptorSetLayout(g_dev, &ciu, NULL, &g_dsl_ubo);
+
         VkPushConstantRange pcr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(vk_push_const) };
         VkPipelineLayoutCreateInfo pl1 = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
         pl1.setLayoutCount = 1; pl1.pSetLayouts = &g_dsl_tex1;
@@ -3086,16 +3659,30 @@ static int vk_init(int w, int h) {
         plm.pushConstantRangeCount = 1; plm.pPushConstantRanges = &pcr;
         p_vkCreatePipelineLayout(g_dev, &plm, NULL, &g_pl_mt);
 
+        VkDescriptorSetLayout raw_dsls[2] = { g_dsl_tex1, g_dsl_ubo };
+        VkPipelineLayoutCreateInfo plr = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+        plr.setLayoutCount = 2; plr.pSetLayouts = raw_dsls;
+        plr.pushConstantRangeCount = 1; plr.pPushConstantRanges = &pcr;
+        p_vkCreatePipelineLayout(g_dev, &plr, NULL, &g_pl_raw);
+
         VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (VK_TEX_CACHE_SLOTS * 4) + 64 };
         VkDescriptorPoolCreateInfo pci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
         pci.maxSets = (VK_TEX_CACHE_SLOTS * 4) + 64;
         pci.poolSizeCount = 1; pci.pPoolSizes = &ps;
         p_vkCreateDescriptorPool(g_dev, &pci, NULL, &g_tex1_pool);
+
+        VkDescriptorPoolSize ups = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_MAX_FRAMES_IN_FLIGHT };
+        VkDescriptorPoolCreateInfo upci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+        upci.maxSets = VK_MAX_FRAMES_IN_FLIGHT;
+        upci.poolSizeCount = 1; upci.pPoolSizes = &ups;
+        p_vkCreateDescriptorPool(g_dev, &upci, NULL, &g_ubo_pool);
     }
 
     /* Shader modules & quad pipelines */
-    g_sm_vs_simple = vk_make_shader(vk_vs_simple_spv, sizeof(vk_vs_simple_spv));
-    g_sm_vs_mt     = vk_make_shader(vk_vs_mt_spv, sizeof(vk_vs_mt_spv));
+    g_sm_vs_simple    = vk_make_shader(vk_vs_simple_spv, sizeof(vk_vs_simple_spv));
+    g_sm_vs_mt        = vk_make_shader(vk_vs_mt_spv, sizeof(vk_vs_mt_spv));
+    g_sm_vs_raw_unlit = vk_make_shader(vk_vs_raw_unlit_spv, sizeof(vk_vs_raw_unlit_spv));
+    g_sm_vs_raw_lit   = vk_make_shader(vk_vs_raw_lit_spv, sizeof(vk_vs_raw_lit_spv));
     g_sm_fs[VK_SH_NOTEX]      = vk_make_shader(vk_fs_notex_spv, sizeof(vk_fs_notex_spv));
     g_sm_fs[VK_SH_TEX1]       = vk_make_shader(vk_fs_tex1_spv, sizeof(vk_fs_tex1_spv));
     g_sm_fs[VK_SH_MT]         = vk_make_shader(vk_fs_mt_spv, sizeof(vk_fs_mt_spv));
@@ -3131,11 +3718,18 @@ static int vk_init(int w, int h) {
     g_quad_pipe_565  = vk_create_quad_pipeline(g_pp_fmt, 1);
     g_quad_pipe_rgba = vk_create_quad_pipeline(VK_FORMAT_R8G8B8A8_UNORM, 1);
 
-    /* Pre-warm common Mali-G31 pipelines at init so racing has zero shader compilation hitches. */
+    /* Pre-warm common Mali-G31 pipelines (CPU-staged + GPU T&L unlit/lit) at init. */
     for (int sh = 0; sh < VK_SH_COUNT; sh++) {
-        vk_get_pipeline(sh, 0, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 0xF, 0);
-        vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0xF, 0);
-        vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, 0xF, 0);
+        vk_get_pipeline(sh, 0, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 0xF, 0, 0);
+        vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0xF, 0, 0);
+        vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, 0xF, 0, 0);
+        if (sh != VK_SH_MT && sh != VK_SH_ATEST_MT) {
+            for (int rm = 1; rm <= 2; rm++) {
+                vk_get_pipeline(sh, 0, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 0xF, 0, rm);
+                vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0xF, 0, rm);
+                vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, 0xF, 0, rm);
+            }
+        }
     }
 
     /* Per-frame-in-flight resources */
@@ -3173,6 +3767,50 @@ static int vk_init(int w, int h) {
         p_vkAllocateMemory(g_dev, &mai, NULL, &fr->vbuf_mem);
         p_vkBindBufferMemory(g_dev, fr->vbuf, fr->vbuf_mem, 0);
         p_vkMapMemory(g_dev, fr->vbuf_mem, 0, VK_VBUF_BYTES, 0, &fr->vbuf_mapped);
+
+        /* Raw GPU T&L vertex, index, and dynamic UBO buffers */
+        {
+            VkBufferCreateInfo rbci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+            rbci.size = VK_RAW_VBUF_BYTES; rbci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+            p_vkCreateBuffer(g_dev, &rbci, NULL, &fr->raw_vbuf);
+            p_vkGetBufferMemoryRequirements(g_dev, fr->raw_vbuf, &req);
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = vk_find_mem_type(req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            p_vkAllocateMemory(g_dev, &mai, NULL, &fr->raw_vbuf_mem);
+            p_vkBindBufferMemory(g_dev, fr->raw_vbuf, fr->raw_vbuf_mem, 0);
+            p_vkMapMemory(g_dev, fr->raw_vbuf_mem, 0, VK_RAW_VBUF_BYTES, 0, &fr->raw_vbuf_mapped);
+
+            rbci.size = VK_RAW_IBUF_BYTES; rbci.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+            p_vkCreateBuffer(g_dev, &rbci, NULL, &fr->raw_ibuf);
+            p_vkGetBufferMemoryRequirements(g_dev, fr->raw_ibuf, &req);
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = vk_find_mem_type(req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            p_vkAllocateMemory(g_dev, &mai, NULL, &fr->raw_ibuf_mem);
+            p_vkBindBufferMemory(g_dev, fr->raw_ibuf, fr->raw_ibuf_mem, 0);
+            p_vkMapMemory(g_dev, fr->raw_ibuf_mem, 0, VK_RAW_IBUF_BYTES, 0, &fr->raw_ibuf_mapped);
+
+            VkDeviceSize ubo_bytes = (VkDeviceSize)VK_RAW_UBO_MAX * sizeof(vk_raw_ubo);
+            rbci.size = ubo_bytes; rbci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+            p_vkCreateBuffer(g_dev, &rbci, NULL, &fr->raw_ubuf);
+            p_vkGetBufferMemoryRequirements(g_dev, fr->raw_ubuf, &req);
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = vk_find_mem_type(req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            p_vkAllocateMemory(g_dev, &mai, NULL, &fr->raw_ubuf_mem);
+            p_vkBindBufferMemory(g_dev, fr->raw_ubuf, fr->raw_ubuf_mem, 0);
+            p_vkMapMemory(g_dev, fr->raw_ubuf_mem, 0, ubo_bytes, 0, &fr->raw_ubuf_mapped);
+
+            VkDescriptorSetAllocateInfo udai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+            udai.descriptorPool = g_ubo_pool; udai.descriptorSetCount = 1; udai.pSetLayouts = &g_dsl_ubo;
+            p_vkAllocateDescriptorSets(g_dev, &udai, &fr->ubo_ds);
+            VkDescriptorBufferInfo bi = { fr->raw_ubuf, 0, sizeof(vk_raw_ubo) };
+            VkWriteDescriptorSet wd = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+            wd.dstSet = fr->ubo_ds; wd.dstBinding = 0; wd.descriptorCount = 1;
+            wd.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; wd.pBufferInfo = &bi;
+            p_vkUpdateDescriptorSets(g_dev, 1, &wd, 0, NULL);
+        }
 
         VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_MT_DESC_PER_FRAME * VK_MT_MAX };
         VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -3599,7 +4237,7 @@ void vulkan_present_loop(void) {
     fflush(stderr);
 }
 
-const psp_render_backend psp_render_vulkan = {
+psp_render_backend psp_render_vulkan = {
     .name        = "vulkan",
     .init        = vk_init,
     .shutdown    = vk_shutdown,
@@ -3607,6 +4245,10 @@ const psp_render_backend psp_render_vulkan = {
     .draw        = vk_draw,
     .finish      = vk_finish,
     .present     = vk_present,
+#ifdef PSP_RENDER_HAS_DRAW_RAW
+    .draw_raw    = vk_draw_raw,
+#else
     .draw_raw    = NULL,
+#endif
     .alloc_verts = vk_alloc_verts,
 };

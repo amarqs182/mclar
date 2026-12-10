@@ -307,6 +307,176 @@ void main() {
 }
 """,
     ),
+    "vk_vs_raw_unlit": (
+        "vert",
+        """#version 450
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec4 a_col;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec3 a_nrm;
+
+layout(set = 1, binding = 0) uniform RawUBO {
+    mat4  mvp;
+    vec4  wv_z;
+    vec4  uv_xform;      /* u_scale, u_off, v_scale, v_off */
+    vec4  scales_fog;    /* x=pos_scale, y=nrm_scale, z=fog_far, w=fog_dist */
+    ivec4 modes;         /* x=fog_enable, y=tex_map_mode, z=tex_proj_mode, w=cmat */
+    vec4  world_c0;
+    vec4  world_c1;
+    vec4  world_c2;
+    vec4  tmat[3];
+    vec4  env_lu;        /* .xyz, w = rnorm */
+    vec4  env_lv;        /* .xyz, w = spow */
+} ubo;
+
+layout(location = 0) out vec4 v_col;
+layout(location = 1) out vec3 v_uvq;
+layout(location = 2) out float v_fog;
+
+void main() {
+    vec4 clip = ubo.mvp * vec4(a_pos, 1.0);
+    gl_Position = vec4(clip.x, -clip.y, 0.5 * (clip.z + clip.w), clip.w);
+    v_fog = (ubo.modes.x != 0 && ubo.scales_fog.w != 0.0)
+          ? clamp((dot(ubo.wv_z, vec4(a_pos, 1.0)) + ubo.scales_fog.z) * ubo.scales_fog.w, 0.0, 1.0)
+          : 1.0;
+    vec2 uv;
+    if (ubo.modes.y == 2) {
+        mat3 W = mat3(ubo.world_c0.xyz, ubo.world_c1.xyz, ubo.world_c2.xyz);
+        vec3 wn = W * (a_nrm * ubo.scales_fog.y);
+        float wl = length(wn);
+        if (wl > 0.0) wn /= wl;
+        uv = vec2(0.5 * (1.0 + dot(wn, ubo.env_lu.xyz)), 0.5 * (1.0 + dot(wn, ubo.env_lv.xyz)));
+    } else if (ubo.modes.y == 1) {
+        vec3 ti;
+        if (ubo.modes.z == 0) ti = a_pos * ubo.scales_fog.x;
+        else if (ubo.modes.z == 1) ti = vec3(a_uv * ubo.uv_xform.xz + ubo.uv_xform.yw, 1.0);
+        else if (ubo.modes.z == 2) { vec3 n = a_nrm * ubo.scales_fog.y; float nl = length(n); ti = (nl > 0.0) ? (n / nl) : n; }
+        else ti = a_nrm * ubo.scales_fog.y;
+        vec4 ti4 = vec4(ti, 1.0);
+        uv = vec2(dot(ubo.tmat[0], ti4), dot(ubo.tmat[1], ti4));
+    } else {
+        uv = a_uv * ubo.uv_xform.xz + ubo.uv_xform.yw;
+    }
+    v_uvq = vec3(uv, 1.0);
+    v_col = a_col;
+}
+""",
+    ),
+    "vk_vs_raw_lit": (
+        "vert",
+        """#version 450
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec4 a_col;
+layout(location = 2) in vec2 a_uv;
+layout(location = 3) in vec3 a_nrm;
+
+layout(set = 1, binding = 0) uniform RawUBO {
+    mat4  mvp;
+    vec4  wv_z;
+    vec4  uv_xform;
+    vec4  scales_fog;
+    ivec4 modes;
+    vec4  world_c0;
+    vec4  world_c1;
+    vec4  world_c2;
+    vec4  tmat[3];
+    vec4  env_lu;
+    vec4  env_lv;
+    vec4  mat_emis;
+    vec4  mat_amb;
+    vec4  mat_diff;
+    vec4  mat_spec;
+    vec4  lt_global_amb;
+    ivec4 lt_on;
+    ivec4 lt_type;
+    ivec4 lt_comp;
+    vec4  lt_pos[4];     /* .xyz, w = spot_exp[i] */
+    vec4  lt_dir[4];     /* .xyz, w = spot_cut[i] */
+    vec4  lt_att[4];
+    vec4  lt_amb[4];
+    vec4  lt_diff[4];
+    vec4  lt_spec[4];
+} ubo;
+
+layout(location = 0) out vec4 v_col;
+layout(location = 1) out vec3 v_uvq;
+layout(location = 2) out float v_fog;
+
+void main() {
+    vec4 clip = ubo.mvp * vec4(a_pos, 1.0);
+    gl_Position = vec4(clip.x, -clip.y, 0.5 * (clip.z + clip.w), clip.w);
+    v_fog = (ubo.modes.x != 0 && ubo.scales_fog.w != 0.0)
+          ? clamp((dot(ubo.wv_z, vec4(a_pos, 1.0)) + ubo.scales_fog.z) * ubo.scales_fog.w, 0.0, 1.0)
+          : 1.0;
+    mat3 W = mat3(ubo.world_c0.xyz, ubo.world_c1.xyz, ubo.world_c2.xyz);
+    vec3 world_t = vec3(ubo.world_c0.w, ubo.world_c1.w, ubo.world_c2.w);
+    vec3 nrm = a_nrm * ubo.scales_fog.y;
+    vec3 wn = W * nrm;
+    if (ubo.env_lu.w > 0.5 || ubo.modes.y == 2) {
+        float wl = length(wn);
+        if (wl > 0.0) wn /= wl;
+    }
+    vec2 uv;
+    if (ubo.modes.y == 2) {
+        uv = vec2(0.5 * (1.0 + dot(wn, ubo.env_lu.xyz)), 0.5 * (1.0 + dot(wn, ubo.env_lv.xyz)));
+    } else if (ubo.modes.y == 1) {
+        vec3 ti;
+        if (ubo.modes.z == 0) ti = a_pos * ubo.scales_fog.x;
+        else if (ubo.modes.z == 1) ti = vec3(a_uv * ubo.uv_xform.xz + ubo.uv_xform.yw, 1.0);
+        else if (ubo.modes.z == 2) { float nl = length(nrm); ti = (nl > 0.0) ? (nrm / nl) : nrm; }
+        else ti = nrm;
+        vec4 ti4 = vec4(ti, 1.0);
+        uv = vec2(dot(ubo.tmat[0], ti4), dot(ubo.tmat[1], ti4));
+    } else {
+        uv = a_uv * ubo.uv_xform.xz + ubo.uv_xform.yw;
+    }
+    v_uvq = vec3(uv, 1.0);
+
+    int cmat = ubo.modes.w;
+    vec4 mat_a = ((cmat & 1) != 0) ? a_col : ubo.mat_amb;
+    vec3 mat_d = ((cmat & 2) != 0) ? a_col.rgb : ubo.mat_diff.rgb;
+    vec3 mat_s = ((cmat & 4) != 0) ? a_col.rgb : ubo.mat_spec.rgb;
+    vec3 rgb = ubo.mat_emis.rgb + mat_a.rgb * ubo.lt_global_amb.rgb;
+    vec3 wp = W * (a_pos * ubo.scales_fog.x) + world_t;
+    float spow = ubo.env_lv.w;
+
+    for (int i = 0; i < 4; i++) {
+        if (ubo.lt_on[i] == 0) continue;
+        vec3 L;
+        float att = 1.0;
+        if (ubo.lt_type[i] == 0) {
+            float ll = length(ubo.lt_pos[i].xyz);
+            L = (ll > 0.0) ? (ubo.lt_pos[i].xyz / ll) : vec3(0.0);
+        } else {
+            vec3 d = ubo.lt_pos[i].xyz - wp;
+            float dist = length(d);
+            L = (dist > 0.0) ? (d / dist) : vec3(0.0);
+            att = 1.0 / max(1e-6, ubo.lt_att[i].x + ubo.lt_att[i].y * dist + ubo.lt_att[i].z * dist * dist);
+            if (ubo.lt_type[i] == 2) {
+                float dl = length(ubo.lt_dir[i].xyz);
+                vec3 sd_v = (dl > 0.0) ? (ubo.lt_dir[i].xyz / dl) : vec3(0.0);
+                float sd = dot(-L, sd_v);
+                if (sd < ubo.lt_dir[i].w) att = 0.0;
+                else att *= pow(max(sd, 0.0), ubo.lt_pos[i].w);
+            }
+        }
+        rgb += att * (mat_a.rgb * ubo.lt_amb[i].rgb);
+        float ndotl = max(dot(wn, L), 0.0);
+        if (ndotl > 0.0) {
+            rgb += att * ndotl * mat_d * ubo.lt_diff[i].rgb;
+            if (ubo.lt_comp[i] == 1 && spow > 0.0) {
+                vec3 H = normalize(L + vec3(0.0, 0.0, 1.0));
+                float ndoth = max(dot(wn, H), 0.0);
+                if (ndoth > 0.0) {
+                    rgb += att * pow(ndoth, spow) * mat_s * ubo.lt_spec[i].rgb;
+                }
+            }
+        }
+    }
+    v_col = vec4(clamp(rgb, 0.0, 1.0), clamp(mat_a.a, 0.0, 1.0));
+}
+""",
+    ),
     "vk_vs_quad": (
         "vert",
         """#version 450
