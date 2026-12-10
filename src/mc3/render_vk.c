@@ -1141,7 +1141,7 @@ static VkPipeline vk_get_pipeline(int sh_id, int blend_en, VkBlendOp bop,
     return pipe;
 }
 
-static VkPipeline vk_create_quad_pipeline(VkFormat color_fmt) {
+static VkPipeline vk_create_quad_pipeline(VkFormat color_fmt, int with_depth) {
     VkPipelineShaderStageCreateInfo stages[2];
     memset(stages, 0, sizeof(stages));
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1165,6 +1165,9 @@ static VkPipeline vk_create_quad_pipeline(VkFormat color_fmt) {
     rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+    ds.depthTestEnable = VK_FALSE;
+    ds.depthWriteEnable = VK_FALSE;
     VkPipelineColorBlendAttachmentState cba;
     memset(&cba, 0, sizeof(cba));
     cba.colorWriteMask = 0xF;
@@ -1176,13 +1179,19 @@ static VkPipeline vk_create_quad_pipeline(VkFormat color_fmt) {
     VkPipelineRenderingCreateInfo rci = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
     rci.colorAttachmentCount = 1;
     rci.pColorAttachmentFormats = &color_fmt;
+    if (with_depth) {
+        rci.depthAttachmentFormat = g_depth_fmt;
+        rci.stencilAttachmentFormat = g_depth_fmt;
+    }
 
     VkGraphicsPipelineCreateInfo pci = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
     pci.pNext = &rci;
     pci.stageCount = 2; pci.pStages = stages;
     pci.pVertexInputState = &vi; pci.pInputAssemblyState = &ia;
     pci.pViewportState = &vp; pci.pRasterizationState = &rs;
-    pci.pMultisampleState = &ms; pci.pColorBlendState = &cb;
+    pci.pMultisampleState = &ms;
+    pci.pDepthStencilState = with_depth ? &ds : NULL;
+    pci.pColorBlendState = &cb;
     pci.pDynamicState = &dyn; pci.layout = g_pl_tex1;
 
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -2093,7 +2102,7 @@ static void vk_present(void) {
 static void vk_begin_fbo_pass(VkCommandBuffer cmd, vk_fbo_slot *fbo,
                               int do_clear_color, const float clear_rgba[4],
                               int do_clear_depth, float clear_z, int do_clear_stencil,
-                              int discard_depth_on_store) {
+                              int discard_depth_on_store, int color_dont_care) {
     vk_transition_image(cmd, fbo->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
                         fbo->color_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     fbo->color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -2102,7 +2111,8 @@ static void vk_begin_fbo_pass(VkCommandBuffer cmd, vk_fbo_slot *fbo,
     color_att.imageView = fbo->color_view;
     color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color_att.loadOp = do_clear_color ? VK_ATTACHMENT_LOAD_OP_CLEAR :
-                       (fbo->has_ge_draws ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+                       (color_dont_care ? VK_ATTACHMENT_LOAD_OP_DONT_CARE :
+                        (fbo->has_ge_draws ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE));
     color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     if (do_clear_color && clear_rgba) {
         color_att.clearValue.color.float32[0] = clear_rgba[0];
@@ -2444,9 +2454,9 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 cur_fbo->scratch_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
                 if (st->blend || st->ztest || st->stencil_enable) {
-                    /* Prime new attachment with 1 fullscreen triangle copy of old (scratch_ds). */
-                    cur_fbo->has_ge_draws = 0; /* DONT_CARE load */
-                    vk_begin_fbo_pass(cmd, cur_fbo, 0, NULL, 0, 0.0f, 0, 0);
+                    /* Prime new color attachment with 1 fullscreen triangle copy of old (scratch_ds),
+                     * while PRESERVING the existing depth & stencil buffers (color_dont_care=1)! */
+                    vk_begin_fbo_pass(cmd, cur_fbo, 0, NULL, 0, 0.0f, 0, 0, 1);
                     VkRect2D sc = { {0, 0}, {(uint32_t)cur_fbo->w, (uint32_t)cur_fbo->h} };
                     p_vkCmdSetScissor(cmd, 0, 1, &sc);
                     p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -2479,7 +2489,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                  * for depth readback, so discard depth on store when no later target switches
                  * back — safe to discard depth whenever fast_pp_en && !cur_fbo->is_pp! */
                 int discard_z = 0;
-                vk_begin_fbo_pass(cmd, cur_fbo, do_clr_c, clr_rgba, do_clr_d, clr_z, do_clr_s, discard_z);
+                vk_begin_fbo_pass(cmd, cur_fbo, do_clr_c, clr_rgba, do_clr_d, clr_z, do_clr_s, discard_z, 0);
                 in_pass = 1;
                 p_vkCmdBindVertexBuffers(cmd, 0, 1, &fr->vbuf, &vb_off);
                 cur_pipe = VK_NULL_HANDLE; cur_ds = VK_NULL_HANDLE;
@@ -3045,9 +3055,9 @@ static int vk_init(int w, int h) {
     g_sm_vs_quad   = vk_make_shader(vk_vs_quad_spv, sizeof(vk_vs_quad_spv));
     g_sm_fs_quad   = vk_make_shader(vk_fs_quad_spv, sizeof(vk_fs_quad_spv));
 
-    g_quad_pipe_swap = vk_create_quad_pipeline(g_swap_fmt);
-    g_quad_pipe_565  = vk_create_quad_pipeline(g_pp_fmt);
-    g_quad_pipe_rgba = vk_create_quad_pipeline(VK_FORMAT_R8G8B8A8_UNORM);
+    g_quad_pipe_swap = vk_create_quad_pipeline(g_swap_fmt, 0);
+    g_quad_pipe_565  = vk_create_quad_pipeline(g_pp_fmt, 1);
+    g_quad_pipe_rgba = vk_create_quad_pipeline(VK_FORMAT_R8G8B8A8_UNORM, 1);
 
     /* Per-frame-in-flight resources */
     for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; i++) {
