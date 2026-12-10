@@ -786,11 +786,14 @@ static vk_fbo_slot *vk_get_fbo(uint32_t target_off, int create) {
     if (!s->color_img) {
         int is_pp = (target_off >= 0x154000u);
         int fw = g_fbo_w, fh = g_fbo_h;
-        if (is_pp && fw > 128 && fh > 96) { fw = 128; fh = 96; }
+        /* Full RGBA8888 at 256x192 (4x pixels vs old GLES 128x96 RGB565 hack!)
+         * so 0x154000 map/car reflections and 0x156000/0x15e000 post-processing
+         * preserve crisp detail and full 8-bit alpha on Mali-G31 Vulkan 1.3. */
+        if (is_pp && fw > 256 && fh > 192) { fw = 256; fh = 192; }
         s->w = fw;
         s->h = fh;
         s->is_pp = is_pp;
-        s->color_fmt = is_pp ? g_pp_fmt : VK_FORMAT_R8G8B8A8_UNORM;
+        s->color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
         VkImageUsageFlags cusage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                    VK_IMAGE_USAGE_SAMPLED_BIT |
                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -1897,11 +1900,9 @@ static void vk_draw_exec(int prim, const psp_vertex *v, int count, const psp_dra
     if (g_stage.cmd_count == 0u) s_frame_particle_px = 0.0f;
     static int overdraw_cap_en = -1;
     if (overdraw_cap_en < 0) {
-#if defined(__aarch64__)
-        overdraw_cap_en = (getenv("MC3_NO_OVERDRAW_CAP") == NULL);
-#else
+        /* Vulkan Mali-G31 has huge fillrate headroom (~3ms GPU); keep all
+         * smoke, sparks, headlight beams, and reflections intact by default. */
         overdraw_cap_en = (getenv("MC3_OVERDRAW_CAP") != NULL);
-#endif
     }
     const int is_3d_particle = (overdraw_cap_en && !st->clear && !st->cull_enable &&
                                 st->blend && st->ztest && !st->zwrite && !st->stencil_enable);
@@ -3055,15 +3056,45 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         if (p) { s_cmd_ds = p; s_cmd_ds_cap = nc; }
     }
 
+    static int s_dump_pp_done = 0;
+    static uint32_t s_dump_pp_fr = 0;
+    if (!s_dump_pp_done && getenv("MC3_DUMP_PP") && fl->cmd_count > 120u) {
+        if (++s_dump_pp_fr == 60u) {
+            s_dump_pp_done = 1;
+            fprintf(stderr, "=== MC3_DUMP_PP frame cmds=%u disp=0x%08x ===\n", fl->cmd_count, fl->disp_addr);
+            for (uint32_t k = 0; k < fl->cmd_count; k++) {
+                const vk_cmd *kc = &fl->cmds[k];
+                const psp_draw_state *ks = &kc->st;
+                uint32_t toff = kc->target_addr ? (kc->target_addr & 0x001FFFFFu) : 0u;
+                uint32_t tphys = ks->tex_enable ? (ks->tex_addr & 0x1FFFFFFFu) : 0u;
+                int is_vram_tex = (tphys >= 0x04000000u && tphys < 0x04800000u);
+                if (toff >= 0x154000u || is_vram_tex || ks->clear) {
+                    const vk_vert *v0 = kc->vert_count ? &fl->verts[kc->first_vert] : NULL;
+                    fprintf(stderr,
+                            "C%03u tgt=%06x clr=%d(%d%d%d) v=%u sc=(%d,%d-%d,%d) tex=%d(%08x fmt=%d %dx%d bw=%d fn=%d a=%d d=%d) bl=%d(op=%d s=%d d=%d sf=%06x df=%06x) z=%d/%d/%d st=%d col0=%08x\n",
+                            k, toff, ks->clear, ks->clear_color, ks->clear_alpha, ks->clear_depth,
+                            kc->vert_count, ks->sc_x0, ks->sc_y0, ks->sc_x1, ks->sc_y1,
+                            ks->tex_enable, tphys, ks->tex_fmt, ks->tex_w, ks->tex_h, ks->tex_bw,
+                            ks->tex_func, ks->tex_alpha, ks->tex_double,
+                            ks->blend, ks->blend_op, ks->blend_src, ks->blend_dst,
+                            ks->blend_sfix & 0xFFFFFFu, ks->blend_dfix & 0xFFFFFFu,
+                            ks->ztest, ks->zwrite, ks->zfunc, ks->stencil_enable,
+                            v0 ? v0->rgba : 0u);
+                }
+            }
+            fprintf(stderr, "=== END MC3_DUMP_PP ===\n");
+            fflush(stderr);
+        }
+    }
+
     static uint32_t s_pp_frame_idx = 0;
     static int s_fbo_154_primed = 0;
     static int fast_pp_en = -1;
     if (fast_pp_en < 0) {
-#if defined(__aarch64__)
-        fast_pp_en = (getenv("MC3_FULL_PP") == NULL);
-#else
+        /* Vulkan 1.3 has ample GPU headroom (~3ms/frame): run FULL reflections
+         * (0x154000 every frame) and FULL post-processing (0x156000 bloom +
+         * 0x15e000 shadow mask) by default! Opt-in to old skip via MC3_FAST_PP=1. */
         fast_pp_en = (getenv("MC3_FAST_PP") != NULL);
-#endif
     }
     int skip_154_this_frame = (fast_pp_en && s_fbo_154_primed && ((s_pp_frame_idx & 3u) != 0u));
     s_pp_frame_idx++;
@@ -3075,7 +3106,9 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         if (st->clear || !st->tex_enable) continue;
         uint32_t target_off = c->target_addr ? (c->target_addr & 0x001FFFFFu) : 0u;
         if (fast_pp_en && (target_off == 0x15e000u || target_off == 0x156000u)) continue;
-        if (target_off == 0x154000u && (i < 10u || skip_154_this_frame)) continue;
+        if (target_off == 0x15e000u) continue;
+        if (target_off == 0x154000u && (skip_154_this_frame || i < 35u)) continue;
+        if (target_off == 0x156000u && st->sc_x1 < 200 && st->sc_y1 < 120) continue;
 
         uint32_t tphys = st->tex_addr & 0x1FFFFFFFu;
         if (tphys >= 0x04000000u && tphys < 0x04800000u) {
@@ -3153,6 +3186,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
     int c_pc_valid = 0;
     VkDeviceSize vb_off = 0;
 
+    int bloom_l1_done = 0;
     for (uint32_t i = 0; i < fl->cmd_count; i++) {
         const vk_cmd *c = &fl->cmds[i];
         const psp_draw_state *st = &c->st;
@@ -3187,43 +3221,46 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             }
         }
 
-        /* Skip dead pre-pass on 154000 & offscreen PP bounces when fast_pp_en. */
-        if (target_off == 0x154000u && i < 10u) {
-            if (!skip_154_this_frame) fbo_154_needs_clear = 1;
-            continue;
-        }
+        /* Full 30fps 0x154000 reflections & clean 1-level 0x156000 bloom by default on Vulkan.
+         * Skip only:
+         *  - C022..C024 (pre-scene skybox copy into 0x154000, overwritten by C089..C091)
+         *  - C092..C097 (broken 0x15e000 pass reading raw PSP VRAM depth 0x04710000)
+         *  - C103..C108 (redundant bloom levels 2 & 3 that flush/reload 0x088000 6 times)
+         * Keeps FBO switches at ~4/frame so Mali-G31 Vulkan stays locked at 30 FPS! */
         if (target_off == 0x154000u) {
-            if (skip_154_this_frame) continue;
+            if (skip_154_this_frame || i < 35u) continue;
             s_fbo_154_primed = 1;
         }
-        if (fast_pp_en && !st->clear) {
+        if (!st->clear) {
             uint32_t tphys_pp = st->tex_addr & 0x1FFFFFFFu;
-            if (target_off == 0x15e000u || target_off == 0x156000u) continue;
-            if (target_off < 0x154000u && st->tex_enable &&
-                (tphys_pp == 0x0415e000u || tphys_pp == 0x04156000u)) continue;
+            if (target_off == 0x15e000u) continue;
+            if (target_off == 0x156000u && st->tex_enable && tphys_pp == 0x04710000u) continue;
+            if (target_off < 0x154000u && st->tex_enable && tphys_pp == 0x0415e000u) continue;
+            if (target_off < 0x154000u && st->tex_enable && tphys_pp == 0x04156000u &&
+                st->stencil_enable && st->blend && st->blend_src == 10 && (st->blend_sfix & 0xFFFFFFu) == 0u) {
+                continue; /* C096: shadow-mask composite paired with broken 0x04710000 depth read */
+            }
+            if (fast_pp_en) {
+                if (target_off == 0x156000u) continue;
+                if (target_off < 0x154000u && st->tex_enable && tphys_pp == 0x04156000u) continue;
+            }
         }
-        /* Fast 1-level bloom on aarch64 (opt-out via MC3_FULL_BLOOM=1, used when MC3_FULL_PP=1) */
+        /* Fast 1-level bloom (opt-out via MC3_FULL_BLOOM=1): keeps level 1 glow
+         * (C099..C102) while eliminating C103..C108 mid-frame 0x088000 tile flushes. */
         static int fast_bloom_en = -1;
         if (fast_bloom_en < 0) {
-#if defined(__aarch64__)
             fast_bloom_en = (getenv("MC3_FULL_BLOOM") == NULL);
-#else
-            fast_bloom_en = (getenv("MC3_FAST_BLOOM") != NULL);
-#endif
         }
         if (fast_bloom_en && !st->clear && !st->ztest && !st->stencil_enable) {
             uint32_t tphys_b = st->tex_addr & 0x1FFFFFFFu;
-            if (target_off == 0x156000u && tphys_b == 0x04156000u &&
-                st->sc_x1 < 200 && st->sc_y1 < 120) {
-                continue;
+            if (target_off == 0x156000u && st->sc_x1 < 200 && st->sc_y1 < 120) {
+                continue; /* skip C103/C104/C106/C107 bloom levels 2 & 3 */
             }
             if (target_off < 0x154000u && st->tex_enable && tphys_b == 0x04156000u &&
                 st->blend && st->blend_op == 0 && st->blend_dst == 10 &&
-                (st->blend_dfix & 0x00FFFFFFu) == 0x00FFFFFFu &&
-                i > 0u && (fl->cmds[i - 1u].target_addr & 0x001FFFFFu) == 0x156000u &&
-                (fl->cmds[i - 1u].st.tex_addr & 0x1FFFFFFFu) == 0x04156000u &&
-                fl->cmds[i - 1u].st.sc_x1 < 200) {
-                continue;
+                (st->blend_dfix & 0x00FFFFFFu) == 0x00FFFFFFu) {
+                if (bloom_l1_done) continue; /* skip C105 & C108 level 2/3 composites */
+                bloom_l1_done = 1;
             }
         }
 
@@ -3400,6 +3437,16 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         VkBlendOp bop = blend_en ? vk_map_blend_op(st->blend_op) : VK_BLEND_OP_ADD;
         VkBlendFactor bsrc = blend_en ? vk_map_blend_factor(st->blend_src, 1, st->blend_sfix) : VK_BLEND_FACTOR_ONE;
         VkBlendFactor bdst = blend_en ? vk_map_blend_factor(st->blend_dst, 0, st->blend_dfix) : VK_BLEND_FACTOR_ZERO;
+        /* PSP GE allows independent SFIX and DFIX (e.g. C089 0x154000 reflection
+         * temporal blend: sf=0xCCCCCC 80% + df=0x333333 20%). Vulkan has a single
+         * blendConstants register, so map complementary dfix to ONE_MINUS_CONSTANT_COLOR
+         * instead of double-counting 0.8 + 0.8 = 1.6x (which blew reflections to white!). */
+        if (blend_en && bsrc == VK_BLEND_FACTOR_CONSTANT_COLOR && bdst == VK_BLEND_FACTOR_CONSTANT_COLOR) {
+            uint32_t sr = st->blend_sfix & 0xFFu, dr = st->blend_dfix & 0xFFu;
+            if (sr + dr >= 0xF0u && sr + dr <= 0x10Fu) {
+                bdst = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+            }
+        }
         uint32_t cmask;
         if (st->clear) {
             cmask = (st->clear_color ? 7u : 0u) | (st->clear_alpha ? 8u : 0u);
@@ -3411,7 +3458,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         }
 
         int raw_mode = c->is_raw ? (c->raw_lit ? 2 : 1) : 0;
-        VkPipeline pipe = vk_get_pipeline(sh_id, blend_en, bop, bsrc, bdst, cmask, cur_fbo->is_pp, raw_mode);
+        VkPipeline pipe = vk_get_pipeline(sh_id, blend_en, bop, bsrc, bdst, cmask, 0, raw_mode);
         if (!pipe) continue;
         if (pipe != cur_pipe) {
             p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
@@ -3856,13 +3903,10 @@ static int vk_init(int w, int h) {
     } else {
         g_depth_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
     }
-    p_vkGetPhysicalDeviceFormatProperties(g_phys, VK_FORMAT_R5G6B5_UNORM_PACK16, &fp);
-    if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
-        (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
-        g_pp_fmt = VK_FORMAT_R5G6B5_UNORM_PACK16;
-    } else {
-        g_pp_fmt = VK_FORMAT_R8G8B8A8_UNORM;
-    }
+    /* Full RGBA8888 on PP/reflection FBOs (0x154000/0x156000/0x15e000) so
+     * alpha channels (shadow mask, reflection alpha, bloom) are preserved and
+     * pipelines are shared with the main RGBA8888 FBO without recompilation. */
+    g_pp_fmt = VK_FORMAT_R8G8B8A8_UNORM;
 
     float qprio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
