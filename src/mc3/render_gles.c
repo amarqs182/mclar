@@ -1450,7 +1450,12 @@ static void SDLCALL gles_audio_callback(void *userdata, Uint8 *stream, int len) 
         if (!g_audio_streams[s].used) continue;
         uint64_t avail = g_audio_streams[s].wpos - g_audio_streams[s].rpos;
         if (!g_audio_streams[s].primed) {
-            if (avail < 1024u && !(avail > 0u && g_audio_streams[s].idle_cnt >= 2u)) {
+#if defined(__aarch64__)
+            const uint64_t prime_frames = 3072u; /* ~70ms cushion against PipeWire/frame jitter */
+#else
+            const uint64_t prime_frames = 1024u;
+#endif
+            if (avail < prime_frames && !(avail > 0u && g_audio_streams[s].idle_cnt >= 4u)) {
                 if (++g_audio_streams[s].idle_cnt > 200u)
                     g_audio_streams[s].used = 0;
                 continue;
@@ -1615,10 +1620,17 @@ void mc3_audio_init_sdl(void) {
         SDL_AudioSpec want, have;
         memset(&want, 0, sizeof(want));
         memset(&have, 0, sizeof(have));
+#if defined(__aarch64__)
+        /* ArchR PipeWire/rk817 runs natively at 48000 Hz; matching hardware rate
+         * avoids daemon-side resampling and 2048 samples gives a smooth 42.6ms period. */
+        want.freq = 48000;
+        want.samples = 2048;
+#else
         want.freq = 44100;
+        want.samples = 1024;
+#endif
         want.format = AUDIO_S16SYS;
         want.channels = 2;
-        want.samples = 1024;
         want.callback = gles_audio_callback;
         g_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
         if (g_audio_dev) {
@@ -1660,10 +1672,17 @@ static int gles_init(int w, int h) {
         SDL_AudioSpec want, have;
         memset(&want, 0, sizeof(want));
         memset(&have, 0, sizeof(have));
+#if defined(__aarch64__)
+        /* ArchR PipeWire/rk817 runs natively at 48000 Hz; matching hardware rate
+         * avoids daemon-side resampling and 2048 samples gives a smooth 42.6ms period. */
+        want.freq = 48000;
+        want.samples = 2048;
+#else
         want.freq = 44100;
+        want.samples = 1024;
+#endif
         want.format = AUDIO_S16SYS;
         want.channels = 2;
-        want.samples = 1024;
         want.callback = gles_audio_callback;
         g_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
         if (g_audio_dev) {

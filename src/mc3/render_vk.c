@@ -105,6 +105,9 @@ static PFN_vkGetInstanceProcAddr g_vkGetInstanceProcAddr = NULL;
     X(vkUpdateDescriptorSets) \
     X(vkCreatePipelineLayout) \
     X(vkDestroyPipelineLayout) \
+    X(vkCreatePipelineCache) \
+    X(vkDestroyPipelineCache) \
+    X(vkGetPipelineCacheData) \
     X(vkCreateGraphicsPipelines) \
     X(vkDestroyPipeline) \
     X(vkCmdBeginRendering) \
@@ -420,6 +423,7 @@ typedef struct {
 
 static vk_pipe_entry g_pipe_cache[VK_PIPE_CACHE_MAX];
 static int           g_pipe_count = 0;
+static VkPipelineCache g_vk_pcache = VK_NULL_HANDLE;
 
 /* Double-buffered frame lists & stage_worker */
 static vk_frame_list   g_stage, g_front, g_exec;
@@ -713,15 +717,15 @@ static vk_fbo_slot *vk_get_fbo(uint32_t target_off, int create) {
         }
         s->color_ds = vk_alloc_tex1_ds(s->color_view, g_fbo_sampler);
         s->color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (!is_pp) {
-            if (vk_create_image_2d(fw, fh, g_depth_fmt,
-                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                                   VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 1, 0,
-                                   &s->depth_img, &s->depth_mem, &s->depth_view) != 0) {
-                return NULL;
-            }
-            s->depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        /* Always attach depth/stencil (including 0x154000 reflection map!) so 3D
+         * reflections render with proper Z-ordering instead of depthless chaos. */
+        if (vk_create_image_2d(fw, fh, g_depth_fmt,
+                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                               VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 1, 0,
+                               &s->depth_img, &s->depth_mem, &s->depth_view) != 0) {
+            return NULL;
         }
+        s->depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
     s->valid = 1;
     s->target_off = target_off;
@@ -1111,8 +1115,8 @@ static VkPipeline vk_get_pipeline(int sh_id, int blend_en, VkBlendOp bop,
     VkPipelineRenderingCreateInfo rci = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
     rci.colorAttachmentCount = 1;
     rci.pColorAttachmentFormats = &cfmt;
-    rci.depthAttachmentFormat = is_pp_target ? VK_FORMAT_UNDEFINED : g_depth_fmt;
-    rci.stencilAttachmentFormat = is_pp_target ? VK_FORMAT_UNDEFINED : g_depth_fmt;
+    rci.depthAttachmentFormat = g_depth_fmt;
+    rci.stencilAttachmentFormat = g_depth_fmt;
 
     VkGraphicsPipelineCreateInfo pci = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
     pci.pNext = &rci;
@@ -1129,7 +1133,7 @@ static VkPipeline vk_get_pipeline(int sh_id, int blend_en, VkBlendOp bop,
     pci.layout = is_mt ? g_pl_mt : g_pl_tex1;
 
     VkPipeline pipe = VK_NULL_HANDLE;
-    if (p_vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &pci, NULL, &pipe) != VK_SUCCESS) {
+    if (p_vkCreateGraphicsPipelines(g_dev, g_vk_pcache, 1, &pci, NULL, &pipe) != VK_SUCCESS) {
         fprintf(stderr, "vk: failed to create pipeline key=0x%llx\n", (unsigned long long)key);
         return VK_NULL_HANDLE;
     }
@@ -1195,7 +1199,7 @@ static VkPipeline vk_create_quad_pipeline(VkFormat color_fmt, int with_depth) {
     pci.pDynamicState = &dyn; pci.layout = g_pl_tex1;
 
     VkPipeline pipe = VK_NULL_HANDLE;
-    p_vkCreateGraphicsPipelines(g_dev, VK_NULL_HANDLE, 1, &pci, NULL, &pipe);
+    p_vkCreateGraphicsPipelines(g_dev, g_vk_pcache, 1, &pci, NULL, &pipe);
     return pipe;
 }
 
@@ -1237,13 +1241,13 @@ static inline void vk_write_vert(vk_vert *dst, const psp_vertex *s,
 }
 
 static inline int vk_tri_culled_2d(const psp_vertex *a, const psp_vertex *b,
-                                   const psp_vertex *c, int cull_mode) {
+                                   const psp_vertex *c, int cull_mode, int is_2d) {
 #ifdef PSP_VERTEX_HAS_SUBPIXEL_FOG
     float x0 = a->fx, x1 = b->fx, x2 = c->fx;
     float y0 = a->fy, y1 = b->fy, y2 = c->fy;
     float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
 #if defined(__aarch64__)
-    const float min_area = 0.5f;
+    const float min_area = is_2d ? 0.01f : 0.5f;
 #else
     const float min_area = 0.01f;
 #endif
@@ -1375,9 +1379,9 @@ static void vk_stage_push_cmd(uint8_t prim_topo, uint32_t first_vert, uint32_t v
             new_st.tex_w == 512 && new_st.tex_h == 512 && new_st.tex_bw == 512 &&
             tphys >= 0x08000000u) {
             is_fmv_draw = 1;
-            if (!g_stage.fmv_buf) g_stage.fmv_buf = (uint8_t *)malloc(512u * 512u * 4u);
+            if (!g_stage.fmv_buf) g_stage.fmv_buf = (uint8_t *)malloc(512u * 272u * 4u);
             if (g_stage.fmv_buf) {
-                psp_mem_read_block(g_stage.fmv_buf, new_st.tex_addr, 512u * 512u * 4u);
+                psp_mem_read_block(g_stage.fmv_buf, new_st.tex_addr, 512u * 272u * 4u);
                 g_stage.fmv_tex_addr = new_st.tex_addr;
                 g_stage.fmv_valid = 1;
             }
@@ -1566,6 +1570,11 @@ static void vk_draw_exec(int prim, const psp_vertex *v, int count, const psp_dra
     vk_vert *dst = dst_base;
     const int gouraud = st->gouraud;
     const int cull_mode = (!st->clear && st->cull_enable) ? (st->cull_dir ? 1 : -1) : 0;
+#ifdef PSP_DRAW_STATE_HAS_THROUGH
+    const int is_2d_prim = (st->through || st->ortho) ? 1 : 0;
+#else
+    const int is_2d_prim = (!st->ztest) ? 1 : 0;
+#endif
 
     static float s_frame_particle_px = 0.0f;
     if (g_stage.cmd_count == 0u) s_frame_particle_px = 0.0f;
@@ -1584,7 +1593,7 @@ static void vk_draw_exec(int prim, const psp_vertex *v, int count, const psp_dra
     if (prim == PSP_PRIM_TRIANGLES) {
         for (int i = 0; i + 2 < count; i += 3) {
             if (!(v[i].behind | v[i + 1].behind | v[i + 2].behind)) {
-                if (vk_tri_culled_2d(&v[i], &v[i + 1], &v[i + 2], cull_mode)) continue;
+                if (vk_tri_culled_2d(&v[i], &v[i + 1], &v[i + 2], cull_mode, is_2d_prim)) continue;
                 if (is_3d_particle) {
 #ifdef PSP_VERTEX_HAS_SUBPIXEL_FOG
                     float a2 = fabsf((v[i + 1].fx - v[i].fx) * (v[i + 2].fy - v[i].fy) -
@@ -1609,7 +1618,7 @@ static void vk_draw_exec(int prim, const psp_vertex *v, int count, const psp_dra
         for (int i = 0; i + 2 < count; i++) {
             int cm = (i & 1) ? -cull_mode : cull_mode;
             if ((v[i].behind | v[i + 1].behind | v[i + 2].behind) ||
-                vk_tri_culled_2d(&v[i], &v[i + 1], &v[i + 2], cm)) {
+                vk_tri_culled_2d(&v[i], &v[i + 1], &v[i + 2], cm, is_2d_prim)) {
                 prev_valid = 0; continue;
             }
             if (is_3d_particle) {
@@ -1646,7 +1655,7 @@ static void vk_draw_exec(int prim, const psp_vertex *v, int count, const psp_dra
             int v0_built = 0, prev_idx = -1;
             for (int i = 1; i + 1 < count; i++) {
                 if (v[i].behind || v[i + 1].behind) continue;
-                if (vk_tri_culled_2d(&v[0], &v[i], &v[i + 1], cull_mode)) continue;
+                if (vk_tri_culled_2d(&v[0], &v[i], &v[i + 1], cull_mode, is_2d_prim)) continue;
                 if (!v0_built) { vk_write_vert(&gv0, &v[0], inv_tw, inv_th, tex_en); v0_built = 1; }
                 dst[0] = gv0;
                 if (prev_idx == i) dst[1] = prev_gv;
@@ -2191,7 +2200,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             g_fmv_ds = vk_alloc_tex1_ds(g_fmv_view, g_samplers[1][1]);
             g_fmv_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         }
-        uint32_t fmv_sz = 512u * 512u * 4u;
+        uint32_t fmv_sz = 512u * 272u * 4u;
         memcpy(g_stg_mapped + g_stg_off, fl->fmv_buf, fmv_sz);
         vk_transition_image(cmd, g_fmv_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
                             g_fmv_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -2200,7 +2209,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         reg.bufferOffset = g_stg_off;
         reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         reg.imageSubresource.layerCount = 1;
-        reg.imageExtent.width = 512; reg.imageExtent.height = 512; reg.imageExtent.depth = 1;
+        reg.imageExtent.width = 512; reg.imageExtent.height = 272; reg.imageExtent.depth = 1;
         p_vkCmdCopyBufferToImage(cmd, g_stg_buf, g_fmv_img,
                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
         vk_transition_image(cmd, g_fmv_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
@@ -2624,9 +2633,10 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             }
             if (st->stencil_mask != c_smask) {
                 p_vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, st->stencil_mask);
-                p_vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFFu);
                 c_smask = st->stencil_mask;
             }
+            p_vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK,
+                                       (st->mask_alpha != 0xFFu) ? 0xFFu : 0x00u);
             if (st->stencil_ref != c_sref) {
                 p_vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, st->stencil_ref);
                 c_sref = st->stencil_ref;
@@ -2727,14 +2737,13 @@ static int vk_create_swapchain(void) {
     VkPresentModeKHR pms[16];
     if (pmc > 16) pmc = 16;
     p_vkGetPhysicalDeviceSurfacePresentModesKHR(g_phys, g_surface, &pmc, pms);
-    int vsync = 1;
+    int vsync = 0; /* Prefer MAILBOX (tear-free, non-blocking) on Wayland; FIFO fallback */
     const char *ve = getenv("MC3_VSYNC");
     if (ve && *ve) vsync = atoi(ve);
     VkPresentModeKHR pm = VK_PRESENT_MODE_FIFO_KHR;
     if (!vsync) {
         for (uint32_t i = 0; i < pmc; i++) {
             if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR) { pm = VK_PRESENT_MODE_MAILBOX_KHR; break; }
-            if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) pm = VK_PRESENT_MODE_IMMEDIATE_KHR;
         }
     }
 
@@ -2813,6 +2822,20 @@ static void vk_shutdown(void) {
     }
     if (g_dev) {
         p_vkDeviceWaitIdle(g_dev);
+        /* Persist Vulkan pipeline cache to disk to eliminate shader compilation stutter. */
+        if (g_vk_pcache) {
+            size_t csz = 0;
+            if (p_vkGetPipelineCacheData(g_dev, g_vk_pcache, &csz, NULL) == VK_SUCCESS && csz > 0) {
+                void *cbuf = malloc(csz);
+                if (cbuf && p_vkGetPipelineCacheData(g_dev, g_vk_pcache, &csz, cbuf) == VK_SUCCESS) {
+                    FILE *cf = fopen("vk_pipeline_cache.bin", "wb");
+                    if (cf) { fwrite(cbuf, 1, csz, cf); fclose(cf); }
+                }
+                free(cbuf);
+            }
+            p_vkDestroyPipelineCache(g_dev, g_vk_pcache, NULL);
+            g_vk_pcache = VK_NULL_HANDLE;
+        }
         for (int i = 0; i < g_pipe_count; i++) p_vkDestroyPipeline(g_dev, g_pipe_cache[i].pipe, NULL);
         g_pipe_count = 0;
         if (g_quad_pipe_swap) p_vkDestroyPipeline(g_dev, g_quad_pipe_swap, NULL);
@@ -3059,9 +3082,39 @@ static int vk_init(int w, int h) {
     g_sm_vs_quad   = vk_make_shader(vk_vs_quad_spv, sizeof(vk_vs_quad_spv));
     g_sm_fs_quad   = vk_make_shader(vk_fs_quad_spv, sizeof(vk_fs_quad_spv));
 
+    /* Load persistent Vulkan pipeline cache (eliminates 1-3s shader stutter on Mali-G31). */
+    {
+        void *cdata = NULL;
+        size_t csz = 0;
+        FILE *cf = fopen("vk_pipeline_cache.bin", "rb");
+        if (cf) {
+            fseek(cf, 0, SEEK_END);
+            long l = ftell(cf);
+            if (l > 0 && l < 16 * 1024 * 1024) {
+                fseek(cf, 0, SEEK_SET);
+                cdata = malloc((size_t)l);
+                if (cdata && fread(cdata, 1, (size_t)l, cf) == (size_t)l) csz = (size_t)l;
+                else { free(cdata); cdata = NULL; }
+            }
+            fclose(cf);
+        }
+        VkPipelineCacheCreateInfo pcci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+        pcci.initialDataSize = csz;
+        pcci.pInitialData = cdata;
+        p_vkCreatePipelineCache(g_dev, &pcci, NULL, &g_vk_pcache);
+        free(cdata);
+    }
+
     g_quad_pipe_swap = vk_create_quad_pipeline(g_swap_fmt, 0);
     g_quad_pipe_565  = vk_create_quad_pipeline(g_pp_fmt, 1);
     g_quad_pipe_rgba = vk_create_quad_pipeline(VK_FORMAT_R8G8B8A8_UNORM, 1);
+
+    /* Pre-warm common Mali-G31 pipelines at init so racing has zero shader compilation hitches. */
+    for (int sh = 0; sh < VK_SH_COUNT; sh++) {
+        vk_get_pipeline(sh, 0, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 0xF, 0);
+        vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0xF, 0);
+        vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, 0xF, 0);
+    }
 
     /* Per-frame-in-flight resources */
     for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; i++) {
