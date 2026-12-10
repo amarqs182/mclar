@@ -2497,9 +2497,10 @@ static void vk_stage_batch_multipass(vk_frame_list *fl) {
 }
 
 /* Async stage_worker SPSC ring on Core 3 */
-#define VK_SW_RING_SIZE 4096u
-#define VK_SW_RING_MASK (VK_SW_RING_SIZE - 1u)
-#define VK_SW_VERT_POOL (256u * 1024u)
+#define VK_SW_RING_SIZE      4096u
+#define VK_SW_RING_MASK      (VK_SW_RING_SIZE - 1u)
+#define VK_SW_VERT_POOL      (256u * 1024u)
+#define VK_SW_RAW_POOL_BYTES (4u * 1024u * 1024u)
 
 typedef struct {
     int            prim;
@@ -2508,12 +2509,32 @@ typedef struct {
     uint32_t       fb_addr;
     psp_draw_state st;
     uint8_t        has_clut;
+    uint8_t        is_raw;
     uint8_t        clut[1024];
+#ifdef PSP_RENDER_HAS_DRAW_RAW
+    int             stride;
+    uint32_t        vtype;
+    int             isz;
+    uint32_t        raw_voff;
+    uint32_t        raw_ioff;
+    uint32_t        raw_nverts;
+    const void     *orig_vdata;
+    psp_xform_state xf;
+#endif
 } vk_sw_job;
 
 static vk_sw_job       g_sw_ring[VK_SW_RING_SIZE];
 static psp_vertex      g_sw_vpool[VK_SW_VERT_POOL];
 static uint32_t        g_sw_vpos = 0;
+#ifdef PSP_RENDER_HAS_DRAW_RAW
+static uint8_t         g_sw_raw_pool[VK_SW_RAW_POOL_BYTES];
+static uint32_t        g_sw_raw_pos = 0;
+static void vk_draw_raw_exec(int prim, const void *vdata, const void *idata,
+                             uint32_t count, int stride, uint32_t vtype, int isz,
+                             uint32_t nverts, const void *orig_vdata,
+                             const psp_xform_state *xf, const psp_draw_state *st,
+                             uint32_t fb_addr);
+#endif
 static volatile uint32_t g_sw_head = 0, g_sw_tail = 0;
 static volatile int    g_sw_stop = 0, g_sw_sleeping = 0, g_sw_started = 0;
 static pthread_t       g_sw_tid;
@@ -2535,9 +2556,7 @@ static void *vk_stage_worker_main(void *arg) {
         sched_setaffinity(0, sizeof(cs), &cs);
     }
 #endif
-    /* Slightly lower CFS priority than vulkan_present_loop / SDLAudioP2 */
-    int nice_rc = nice(2);
-    (void)nice_rc;
+    /* Core 3 is dedicated to async staging & GPU T&L raw vertex unpacking */
     for (;;) {
         uint32_t h = __atomic_load_n(&g_sw_head, __ATOMIC_RELAXED);
         uint32_t t = __atomic_load_n(&g_sw_tail, __ATOMIC_ACQUIRE);
@@ -2569,6 +2588,14 @@ static void *vk_stage_worker_main(void *arg) {
         } else {
             j->st.clut = NULL;
         }
+#ifdef PSP_RENDER_HAS_DRAW_RAW
+        if (j->is_raw) {
+            const void *vp = &g_sw_raw_pool[j->raw_voff];
+            const void *ip = j->isz ? (const void *)&g_sw_raw_pool[j->raw_ioff] : NULL;
+            vk_draw_raw_exec(j->prim, vp, ip, (uint32_t)j->count, j->stride, j->vtype, j->isz,
+                             j->raw_nverts, j->orig_vdata, &j->xf, &j->st, j->fb_addr);
+        } else
+#endif
         vk_draw_exec(j->prim, &g_sw_vpool[j->vert_off], j->count, &j->st, j->fb_addr);
         __atomic_store_n(&g_sw_head, h + 1u, __ATOMIC_RELEASE);
     }
@@ -2631,6 +2658,7 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
 
     vk_sw_job *j = &g_sw_ring[t & VK_SW_RING_MASK];
     j->prim = prim; j->count = count; j->vert_off = voff; j->fb_addr = g_fb_addr;
+    j->is_raw = 0;
     j->st = *st;
     if (st->tex_enable && st->clut &&
         (st->tex_fmt == PSP_TPSM_T4 || st->tex_fmt == PSP_TPSM_T8 ||
@@ -2831,12 +2859,11 @@ static void vk_fill_raw_ubo(vk_raw_ubo *u, const psp_xform_state *xf, const psp_
     }
 }
 
-static void vk_draw_raw(int prim, const void *vdata, const void *idata,
-                        uint32_t count, int stride, uint32_t vtype, int isz,
-                        const psp_xform_state *xf, const psp_draw_state *st) {
-    if (!vdata || count == 0 || stride <= 0 || !xf || !st) return;
-    vk_stage_worker_drain();
-
+static void vk_draw_raw_exec(int prim, const void *vdata, const void *idata,
+                             uint32_t count, int stride, uint32_t vtype, int isz,
+                             uint32_t nverts, const void *orig_vdata,
+                             const psp_xform_state *xf, const psp_draw_state *st,
+                             uint32_t fb_addr) {
     uint8_t topo = 0;
     uint32_t out_idx_count = 0;
     switch (prim) {
@@ -2848,33 +2875,15 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
     case PSP_PRIM_TRIANGLE_FAN:   topo = 0; out_idx_count = (count >= 3u) ? (count - 2u) * 3u : 0u; break;
     default: return;
     }
-    if (out_idx_count == 0) return;
+    if (out_idx_count == 0 || nverts == 0 || nverts > 65535u) return;
 
-    uint32_t nverts = count;
-    if (isz > 0) {
-        if (!idata) return;
-        uint32_t max_idx = 0;
-#ifdef PSP_XFORM_HAS_RAW_NVERTS
-        if (xf->raw_nverts > 0u) {
-            max_idx = xf->raw_nverts - 1u;
-        } else
-#endif
-        if (isz == 1) {
-            const uint8_t *ip = (const uint8_t *)idata;
-            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
-        } else if (isz == 2) {
-            const uint16_t *ip = (const uint16_t *)idata;
-            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
-        } else {
-            const uint32_t *ip = (const uint32_t *)idata;
-            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
-        }
-        nverts = max_idx + 1u;
+    static uint32_t s_rv_vtype = ~0u;
+    static int s_rv_to = -1, s_rv_co = -1, s_rv_no = -1, s_rv_po = -1;
+    if (vtype != s_rv_vtype) {
+        vk_raw_vertex_offsets(vtype, &s_rv_to, &s_rv_co, &s_rv_no, &s_rv_po);
+        s_rv_vtype = vtype;
     }
-    if (nverts > 65535u) return;
-
-    int to, co, no, po;
-    vk_raw_vertex_offsets(vtype, &to, &co, &no, &po);
+    int to = s_rv_to, co = s_rv_co, no = s_rv_no, po = s_rv_po;
     if (po < 0) return;
     int pfmt = (int)((vtype >> 7) & 3u);
     int cfmt = (int)((vtype >> 2) & 7u);
@@ -2905,7 +2914,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
     uint32_t vbase = 0;
     int hit = 0;
     for (int ci = 0; ci < VK_RAW_VCACHE_SLOTS; ci++) {
-        if (s_rvcache[ci].vdata == vdata && s_rvcache[ci].nverts >= nverts &&
+        if (s_rvcache[ci].vdata == orig_vdata && s_rvcache[ci].nverts >= nverts &&
             s_rvcache[ci].vtype == vtype && s_rvcache[ci].stride == stride &&
             s_rvcache[ci].mat == mat_key &&
             s_rvcache[ci].fp0 == fp0 && s_rvcache[ci].fp1 == fp1) {
@@ -3037,7 +3046,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
             }
         }
         g_stage.raw_vert_count += nverts;
-        s_rvcache[s_rvcache_next].vdata = vdata;
+        s_rvcache[s_rvcache_next].vdata = orig_vdata;
         s_rvcache[s_rvcache_next].nverts = nverts;
         s_rvcache[s_rvcache_next].vtype = vtype;
         s_rvcache[s_rvcache_next].stride = stride;
@@ -3094,40 +3103,70 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
     #undef RD_IDX
     g_stage.raw_idx_count += out_idx_count;
 
-    /* Pack & deduplicate UBO (compare unlit prefix only when !lt_enable; check last 4 UBOs) */
-    vk_raw_ubo ubo_tmp;
-    vk_fill_raw_ubo(&ubo_tmp, xf, st, vtype);
-    const size_t ubo_cmp_sz = xf->lt_enable ? sizeof(vk_raw_ubo) : offsetof(vk_raw_ubo, mat_emis);
+    /* Pack & deduplicate UBO with zero-copy unlit fast-path */
+    static uint16_t s_last_raw_xidx = 0;
     uint16_t xidx = 0;
     int ubo_found = 0;
-    uint32_t ubo_scan = g_stage.raw_ubo_count < 4u ? g_stage.raw_ubo_count : 4u;
-    for (uint32_t ui = 1u; ui <= ubo_scan; ui++) {
-        uint32_t cand = g_stage.raw_ubo_count - ui;
-        if (memcmp(&g_stage.raw_ubos[cand], &ubo_tmp, ubo_cmp_sz) == 0) {
-            xidx = (uint16_t)cand;
+    if (!xf->lt_enable && xf->tex_map_mode == 0 && g_stage.raw_ubo_count > 0u &&
+        s_last_raw_xidx < g_stage.raw_ubo_count) {
+        const vk_raw_ubo *lu = &g_stage.raw_ubos[s_last_raw_xidx];
+        int fog_m = (g_mc3_cfg.fog_en && !st->clear && st->fog_enable) ? 1 : 0;
+        float pscale = (pfmt == 1) ? (1.0f / 128.0f) : (pfmt == 2) ? (1.0f / 32768.0f) : 1.0f;
+        if (lu->modes[1] == 0 && lu->modes[0] == fog_m && lu->scales_fog[0] == pscale &&
+            lu->uv_xform[0] == xf->u_scale && lu->uv_xform[1] == xf->u_off &&
+            lu->uv_xform[2] == xf->v_scale && lu->uv_xform[3] == xf->v_off &&
+            memcmp(lu->mvp, xf->ndc_mvp, 64) == 0 &&
+            (!fog_m || (lu->scales_fog[2] == st->fog_far && lu->scales_fog[3] == st->fog_dist &&
+                        memcmp(lu->wv_z, xf->wv_z, 16) == 0))) {
+            xidx = s_last_raw_xidx;
             ubo_found = 1;
-            break;
         }
     }
     if (!ubo_found) {
-        if (g_stage.raw_ubo_count >= VK_RAW_UBO_MAX) return;
-        if (g_stage.raw_ubo_count >= g_stage.raw_ubo_cap) {
-            uint32_t ncap = g_stage.raw_ubo_cap ? g_stage.raw_ubo_cap * 2u : 512u;
-            if (ncap > VK_RAW_UBO_MAX) ncap = VK_RAW_UBO_MAX;
-            vk_raw_ubo *up = (vk_raw_ubo *)realloc(g_stage.raw_ubos, (size_t)ncap * sizeof(*up));
-            if (!up) return;
-            g_stage.raw_ubos = up; g_stage.raw_ubo_cap = ncap;
+        vk_raw_ubo ubo_tmp;
+        vk_fill_raw_ubo(&ubo_tmp, xf, st, vtype);
+        const size_t ubo_cmp_sz = xf->lt_enable ? sizeof(vk_raw_ubo) : offsetof(vk_raw_ubo, mat_emis);
+        uint32_t ubo_scan = g_stage.raw_ubo_count < 4u ? g_stage.raw_ubo_count : 4u;
+        for (uint32_t ui = 1u; ui <= ubo_scan; ui++) {
+            uint32_t cand = g_stage.raw_ubo_count - ui;
+            if (memcmp(&g_stage.raw_ubos[cand], &ubo_tmp, ubo_cmp_sz) == 0) {
+                xidx = (uint16_t)cand;
+                ubo_found = 1;
+                break;
+            }
         }
-        xidx = (uint16_t)g_stage.raw_ubo_count++;
-        if (xf->lt_enable) {
-            g_stage.raw_ubos[xidx] = ubo_tmp;
-        } else {
-            memcpy(&g_stage.raw_ubos[xidx], &ubo_tmp, ubo_cmp_sz);
-            g_stage.raw_ubos[xidx].lt_on[0] = -1; /* sentinel: never match a lit draw */
+        if (!ubo_found) {
+            if (g_stage.raw_ubo_count >= VK_RAW_UBO_MAX) return;
+            if (g_stage.raw_ubo_count >= g_stage.raw_ubo_cap) {
+                uint32_t ncap = g_stage.raw_ubo_cap ? g_stage.raw_ubo_cap * 2u : 512u;
+                if (ncap > VK_RAW_UBO_MAX) ncap = VK_RAW_UBO_MAX;
+                vk_raw_ubo *up = (vk_raw_ubo *)realloc(g_stage.raw_ubos, (size_t)ncap * sizeof(*up));
+                if (!up) return;
+                g_stage.raw_ubos = up; g_stage.raw_ubo_cap = ncap;
+            }
+            xidx = (uint16_t)g_stage.raw_ubo_count++;
+            if (xf->lt_enable) {
+                g_stage.raw_ubos[xidx] = ubo_tmp;
+            } else {
+                memcpy(&g_stage.raw_ubos[xidx], &ubo_tmp, ubo_cmp_sz);
+                g_stage.raw_ubos[xidx].lt_on[0] = -1; /* sentinel: never match a lit draw */
+            }
         }
+        s_last_raw_xidx = xidx;
     }
 
-    /* Texture & CLUT snapshot (same as vk_stage_push_cmd) */
+    /* Per-frame texture hash cache (avoids re-reading/hashing the same RAM texture 20x/frame) */
+    static struct {
+        uint32_t addr, hash;
+        uint16_t w, h, bw;
+        uint8_t  fmt, valid;
+    } s_thash[32];
+    static int s_thash_next = 0;
+    if (g_stage.cmd_count == 0u) {
+        memset(s_thash, 0, sizeof(s_thash));
+        s_thash_next = 0;
+    }
+
     psp_draw_state new_st = *st;
     new_st.clut = NULL;
     if (!new_st.tex_enable) {
@@ -3139,42 +3178,52 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
     if (new_st.tex_enable && new_st.tex_addr) {
         uint32_t tphys = new_st.tex_addr & 0x1FFFFFFFu;
         if (tphys >= 0x08000000u) {
-            cmd_data_hash = hash_tex_sample(new_st.tex_addr, new_st.tex_w, new_st.tex_h, new_st.tex_bw, new_st.tex_fmt);
+            int thit = 0;
+            for (int ti = 0; ti < 32; ti++) {
+                if (s_thash[ti].valid && s_thash[ti].addr == new_st.tex_addr &&
+                    s_thash[ti].w == (uint16_t)new_st.tex_w && s_thash[ti].h == (uint16_t)new_st.tex_h &&
+                    s_thash[ti].bw == (uint16_t)new_st.tex_bw && s_thash[ti].fmt == (uint8_t)new_st.tex_fmt) {
+                    cmd_data_hash = s_thash[ti].hash;
+                    thit = 1;
+                    break;
+                }
+            }
+            if (!thit) {
+                cmd_data_hash = hash_tex_sample(new_st.tex_addr, new_st.tex_w, new_st.tex_h, new_st.tex_bw, new_st.tex_fmt);
+                s_thash[s_thash_next].addr = new_st.tex_addr;
+                s_thash[s_thash_next].hash = cmd_data_hash;
+                s_thash[s_thash_next].w = (uint16_t)new_st.tex_w;
+                s_thash[s_thash_next].h = (uint16_t)new_st.tex_h;
+                s_thash[s_thash_next].bw = (uint16_t)new_st.tex_bw;
+                s_thash[s_thash_next].fmt = (uint8_t)new_st.tex_fmt;
+                s_thash[s_thash_next].valid = 1;
+                s_thash_next = (s_thash_next + 1) & 31;
+            }
         }
     }
-    uint32_t cmd_clut_offset = UINT32_MAX, cmd_clut_len = 0, cmd_clut_hash = 0;
-    if (new_st.tex_enable && st->clut &&
-        (new_st.tex_fmt == PSP_TPSM_T4 || new_st.tex_fmt == PSP_TPSM_T8 ||
-         new_st.tex_fmt == PSP_TPSM_T16 || new_st.tex_fmt == PSP_TPSM_T32)) {
-        uint32_t clut_sz = 1024u;
-        if (g_stage.clut_bytes + clut_sz > g_stage.clut_cap) {
-            uint32_t ncap = g_stage.clut_cap ? g_stage.clut_cap * 2u : 65536u;
-            while (ncap < g_stage.clut_bytes + clut_sz) ncap *= 2u;
-            uint8_t *cp = (uint8_t *)realloc(g_stage.cluts, ncap);
-            if (cp) { g_stage.cluts = cp; g_stage.clut_cap = ncap; }
-        }
-        if (g_stage.clut_bytes + clut_sz <= g_stage.clut_cap) {
-            memcpy(g_stage.cluts + g_stage.clut_bytes, st->clut, clut_sz);
-            cmd_clut_offset = g_stage.clut_bytes;
-            cmd_clut_len = clut_sz;
-            uint32_t esz = (new_st.clut_fmt == 3) ? 4u : 2u;
-            uint32_t off = ((uint32_t)new_st.clut_start << 4) * esz;
-            uint32_t hlen = (new_st.tex_fmt == PSP_TPSM_T4) ? (16u * esz) : (((uint32_t)new_st.clut_mask + 1u) * esz);
-            if (off >= clut_sz) { off = 0u; hlen = clut_sz; }
-            else if (off + hlen > clut_sz) { hlen = clut_sz - off; }
-            cmd_clut_hash = fnv1a_32(st->clut + off, hlen);
-            g_stage.clut_bytes += clut_sz;
-        }
+
+    /* Compute CLUT hash BEFORE copying 1024 bytes so merged draws skip memcpy(1024 B) completely! */
+    int has_clut = (new_st.tex_enable && st->clut &&
+                    (new_st.tex_fmt == PSP_TPSM_T4 || new_st.tex_fmt == PSP_TPSM_T8 ||
+                     new_st.tex_fmt == PSP_TPSM_T16 || new_st.tex_fmt == PSP_TPSM_T32));
+    uint32_t cmd_clut_hash = 0;
+    if (has_clut) {
+        uint32_t esz = (new_st.clut_fmt == 3) ? 4u : 2u;
+        uint32_t off = ((uint32_t)new_st.clut_start << 4) * esz;
+        uint32_t hlen = (new_st.tex_fmt == PSP_TPSM_T4) ? (16u * esz) : (((uint32_t)new_st.clut_mask + 1u) * esz);
+        if (off >= 1024u) { off = 0u; hlen = 1024u; }
+        else if (off + hlen > 1024u) { hlen = 1024u - off; }
+        cmd_clut_hash = fnv1a_32(st->clut + off, hlen);
     }
 
     vk_cmd tmp;
     memset(&tmp, 0, sizeof(tmp));
-    tmp.target_addr = g_fb_addr;
+    tmp.target_addr = fb_addr;
     tmp.prim_topo = topo;
     tmp.vert_count = out_idx_count;
     tmp.st = new_st;
-    tmp.clut_offset = cmd_clut_offset;
-    tmp.clut_len = cmd_clut_len;
+    tmp.clut_offset = UINT32_MAX;
+    tmp.clut_len = 0;
     tmp.clut_hash = cmd_clut_hash;
     tmp.data_hash = cmd_data_hash;
     tmp.is_raw = 1;
@@ -3196,11 +3245,25 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
                 uint16_t vd16 = (uint16_t)vdelta;
                 for (uint32_t k = 0; k < out_idx_count; k++) idst[k] = (uint16_t)(idst[k] + vd16);
             }
-            if (cmd_clut_offset != UINT32_MAX && cmd_clut_offset + cmd_clut_len == g_stage.clut_bytes) {
-                g_stage.clut_bytes = cmd_clut_offset;
-            }
             prev->vert_count += out_idx_count;
             return;
+        }
+    }
+
+    /* Only copy 1024-byte CLUT when emitting a new draw command */
+    if (has_clut) {
+        uint32_t clut_sz = 1024u;
+        if (g_stage.clut_bytes + clut_sz > g_stage.clut_cap) {
+            uint32_t ncap = g_stage.clut_cap ? g_stage.clut_cap * 2u : 65536u;
+            while (ncap < g_stage.clut_bytes + clut_sz) ncap *= 2u;
+            uint8_t *cp = (uint8_t *)realloc(g_stage.cluts, ncap);
+            if (cp) { g_stage.cluts = cp; g_stage.clut_cap = ncap; }
+        }
+        if (g_stage.clut_bytes + clut_sz <= g_stage.clut_cap) {
+            memcpy(g_stage.cluts + g_stage.clut_bytes, st->clut, clut_sz);
+            tmp.clut_offset = g_stage.clut_bytes;
+            tmp.clut_len = clut_sz;
+            g_stage.clut_bytes += clut_sz;
         }
     }
 
@@ -3211,6 +3274,103 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
         g_stage.cmds = p; g_stage.cmd_cap = ncap;
     }
     g_stage.cmds[g_stage.cmd_count++] = tmp;
+}
+
+static void vk_draw_raw(int prim, const void *vdata, const void *idata,
+                        uint32_t count, int stride, uint32_t vtype, int isz,
+                        const psp_xform_state *xf, const psp_draw_state *st) {
+    if (!vdata || count == 0 || stride <= 0 || !xf || !st) return;
+
+    uint32_t nverts = count;
+    if (isz > 0) {
+        if (!idata) return;
+        uint32_t max_idx = 0;
+#ifdef PSP_XFORM_HAS_RAW_NVERTS
+        if (xf->raw_nverts > 0u) {
+            max_idx = xf->raw_nverts - 1u;
+        } else
+#endif
+        if (isz == 1) {
+            const uint8_t *ip = (const uint8_t *)idata;
+            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
+        } else if (isz == 2) {
+            const uint16_t *ip = (const uint16_t *)idata;
+            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
+        } else {
+            const uint32_t *ip = (const uint32_t *)idata;
+            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
+        }
+        nverts = max_idx + 1u;
+    }
+    if (nverts > 65535u) return;
+
+    uint32_t vbytes = nverts * (uint32_t)stride;
+    uint32_t ibytes = isz ? (count * (uint32_t)isz) : 0u;
+    uint32_t vbytes_al = (vbytes + 15u) & ~15u;
+    uint32_t ibytes_al = (ibytes + 15u) & ~15u;
+    uint32_t need = vbytes_al + ibytes_al;
+
+    if (!g_sw_started || need >= VK_SW_RAW_POOL_BYTES / 2u) {
+        vk_stage_worker_drain();
+        vk_draw_raw_exec(prim, vdata, idata, count, stride, vtype, isz, nverts, vdata, xf, st, g_fb_addr);
+        return;
+    }
+
+    uint32_t t = __atomic_load_n(&g_sw_tail, __ATOMIC_RELAXED);
+    uint32_t h = __atomic_load_n(&g_sw_head, __ATOMIC_ACQUIRE);
+    if (t - h >= VK_SW_RING_SIZE - 1u) {
+        vk_stage_worker_drain();
+        t = __atomic_load_n(&g_sw_tail, __ATOMIC_RELAXED);
+        h = __atomic_load_n(&g_sw_head, __ATOMIC_ACQUIRE);
+    }
+    if (g_sw_raw_pos + need > VK_SW_RAW_POOL_BYTES) {
+        vk_stage_worker_drain();
+        g_sw_raw_pos = 0;
+        t = __atomic_load_n(&g_sw_tail, __ATOMIC_RELAXED);
+        h = __atomic_load_n(&g_sw_head, __ATOMIC_ACQUIRE);
+    }
+    uint32_t voff = g_sw_raw_pos;
+    memcpy(&g_sw_raw_pool[voff], vdata, vbytes);
+    uint32_t ioff = voff + vbytes_al;
+    if (ibytes) memcpy(&g_sw_raw_pool[ioff], idata, ibytes);
+    g_sw_raw_pos = ioff + ibytes_al;
+
+    vk_sw_job *j = &g_sw_ring[t & VK_SW_RING_MASK];
+    j->prim = prim;
+    j->count = (int)count;
+    j->fb_addr = g_fb_addr;
+    j->is_raw = 1;
+    j->stride = stride;
+    j->vtype = vtype;
+    j->isz = isz;
+    j->raw_voff = voff;
+    j->raw_ioff = ioff;
+    j->raw_nverts = nverts;
+    j->orig_vdata = vdata;
+    j->xf = *xf;
+    j->st = *st;
+    if (st->tex_enable && st->clut &&
+        (st->tex_fmt == PSP_TPSM_T4 || st->tex_fmt == PSP_TPSM_T8 ||
+         st->tex_fmt == PSP_TPSM_T16 || st->tex_fmt == PSP_TPSM_T32) &&
+        st->clut_gen != g_sw_last_clut_gen) {
+        memcpy(j->clut, st->clut, 1024);
+        j->has_clut = 1;
+        g_sw_last_clut_gen = st->clut_gen;
+    } else {
+        j->has_clut = 0;
+    }
+
+    uint32_t nt = t + 1u;
+    if ((nt - h) <= 4u || (nt & 15u) == 0u) {
+        __atomic_store_n(&g_sw_tail, nt, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&g_sw_sleeping, __ATOMIC_SEQ_CST)) {
+            pthread_mutex_lock(&g_sw_mtx);
+            pthread_cond_signal(&g_sw_cv);
+            pthread_mutex_unlock(&g_sw_mtx);
+        }
+    } else {
+        __atomic_store_n(&g_sw_tail, nt, __ATOMIC_RELEASE);
+    }
 }
 #endif
 
@@ -3233,6 +3393,10 @@ static void vk_swap_frame_lists(vk_frame_list *a, vk_frame_list *b) {
 
 static void vk_present(void) {
     vk_stage_worker_drain();
+    g_sw_vpos = 0;
+#ifdef PSP_RENDER_HAS_DRAW_RAW
+    g_sw_raw_pos = 0;
+#endif
     vk_stage_batch_multipass(&g_stage);
     g_stage_tex_epoch++;
     uint32_t disp_addr = psp_display_framebuffer();
@@ -3758,7 +3922,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             s_fbo_154_primed = 1;
         }
         if (!st->clear) {
-            if (!cfg_shadows_en && st->stencil_enable && !st->through) continue;
+            if (!cfg_shadows_en && st->stencil_enable && !st->through && !st->ortho) continue;
             uint32_t tphys_pp = st->tex_addr & 0x1FFFFFFFu;
             if (target_off == 0x15e000u) continue;
             if (target_off == 0x156000u && st->tex_enable && tphys_pp == 0x04710000u) continue;
