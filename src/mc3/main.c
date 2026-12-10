@@ -48,6 +48,7 @@
 #include <ucontext.h>
 
 #include "render_gles.h"
+#include "render_vk.h"
 #include "render_sdl.h"
 #include "render_terminal.h"
 
@@ -425,7 +426,7 @@ int main(int argc, char **argv) {
         else if (opt == 'd') data_dir = optarg;
         else if (opt == 'l') log_path = optarg;
         else {
-            fprintf(stderr, "usage: mc3 -e <EBOOT.ELF> [-r software|gles32|null] [-d <data_dir>] [-l <log_path>]\n");
+            fprintf(stderr, "usage: mc3 -e <EBOOT.ELF> [-r software|gles32|vulkan|null] [-d <data_dir>] [-l <log_path>]\n");
             return 2;
         }
     }
@@ -467,6 +468,9 @@ int main(int argc, char **argv) {
     mc3_telemetry_init(log_path, render_name);
 #if defined(PSPRECOMP_HAVE_GLES)
     psp_render_register_backend(&psp_render_gles32);
+#endif
+#if defined(PSPRECOMP_HAVE_VULKAN)
+    psp_render_register_backend(&psp_render_vulkan);
 #endif
 #if defined(PSPRECOMP_HAVE_SDL2)
     psp_render_register_backend(&psp_render_sdl2);
@@ -576,6 +580,19 @@ return 1;
 }
 mc3_pin_core(1);
 gles32_present_loop();
+psp_exit_requested_set(1);
+pthread_join(guest_tid, NULL);
+} else
+#endif
+#if defined(PSPRECOMP_HAVE_VULKAN)
+if (strcmp(render_name, "vulkan") == 0) {
+pthread_t guest_tid;
+if (pthread_create(&guest_tid, NULL, guest_thread_main, &gctx) != 0) {
+fprintf(stderr, "mc3: failed to create guest thread\n");
+return 1;
+}
+mc3_pin_core(1);
+vulkan_present_loop();
 psp_exit_requested_set(1);
 pthread_join(guest_tid, NULL);
 } else

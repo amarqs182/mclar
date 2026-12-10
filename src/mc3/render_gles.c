@@ -1609,6 +1609,40 @@ static void stage_worker_stop(void);
 #ifdef PSP_RENDER_HAS_DRAW_RAW
 extern psp_render_backend g_gles_be;
 #endif
+void mc3_audio_init_sdl(void) {
+    if (g_audio_dev) return;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
+        SDL_AudioSpec want, have;
+        memset(&want, 0, sizeof(want));
+        memset(&have, 0, sizeof(have));
+        want.freq = 44100;
+        want.format = AUDIO_S16SYS;
+        want.channels = 2;
+        want.samples = 1024;
+        want.callback = gles_audio_callback;
+        g_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+        if (g_audio_dev) {
+            g_audio_have_freq = (have.freq > 0) ? have.freq : 44100;
+            mc3_telemetry_log_audio_spec(want.freq, want.samples, want.channels,
+                                         have.freq, have.samples, have.channels, have.size);
+            SDL_PauseAudioDevice(g_audio_dev, 0);
+            psp_audio_set_sink(gles_audio_sink);
+            psp_audio_set_buffered_fn(gles_audio_buffered_frames);
+        } else {
+            fprintf(stderr, "audio: SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
+        }
+    }
+}
+
+void mc3_audio_shutdown_sdl(void) {
+    if (g_audio_dev) {
+        psp_audio_set_sink(NULL);
+        psp_audio_set_buffered_fn(NULL);
+        SDL_CloseAudioDevice(g_audio_dev);
+        g_audio_dev = 0;
+    }
+}
+
 static int gles_init(int w, int h) {
 #ifdef PSP_RENDER_HAS_DRAW_RAW
     if (!getenv("MC3_GPU_TL")) g_gles_be.draw_raw = NULL;

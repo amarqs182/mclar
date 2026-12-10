@@ -171,13 +171,24 @@ else()
     endif()
 endif()
 
+if (PSPRECOMP_HAVE_GLES OR PSPRECOMP_HAVE_SDL2)
+    set(PSPRECOMP_HAVE_VULKAN 1)
+    list(APPEND MC3_SRCS render_vk.c)
+    message(STATUS "mc3: Vulkan 1.3 backend enabled (dynamic loader via SDL2)")
+endif()
+
 add_executable(mc3 ${MC3_SRCS})
 target_compile_definitions(mc3 PRIVATE PSP_DIRECT_VMEM=1)
 
 target_include_directories(mc3 PRIVATE
     ${CMAKE_SOURCE_DIR}/src/psprecomp/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/vk_headers
     ${GEN_DIR}
 )
+
+if (PSPRECOMP_HAVE_VULKAN)
+    set_source_files_properties(main.c render_vk.c PROPERTIES COMPILE_DEFINITIONS PSPRECOMP_HAVE_VULKAN=1)
+endif()
 
 target_link_libraries(mc3 PRIVATE psprecomp m)
 
@@ -207,6 +218,7 @@ endif()
 add_executable(mc3_trace ${MC3_SRCS})
 target_include_directories(mc3_trace PRIVATE
     ${CMAKE_SOURCE_DIR}/src/psprecomp/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/vk_headers
     ${GEN_DIR}
 )
 target_link_libraries(mc3_trace PRIVATE psprecomp m)
