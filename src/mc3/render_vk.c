@@ -2350,7 +2350,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
 
         /* Skip dead pre-pass on 154000 & offscreen PP bounces when fast_pp_en. */
         if (target_off == 0x154000u && i < 10u) {
-            fbo_154_needs_clear = 1;
+            if (!skip_154_this_frame) fbo_154_needs_clear = 1;
             continue;
         }
         if (target_off == 0x154000u) {
@@ -2468,7 +2468,10 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                     in_pass = 1;
                     p_vkCmdBindVertexBuffers(cmd, 0, 1, &fr->vbuf, &vb_off);
                     cur_pipe = VK_NULL_HANDLE; cur_ds = VK_NULL_HANDLE;
-                    c_sx0 = -1; c_ztest = -1; c_cull = -1; c_topo = -1; c_sten = -1; c_pc_valid = 0;
+                    c_sx0 = -1; c_ztest = -1; c_zwrite = -1; c_zfunc = -1;
+                    c_cull = -1; c_cdir = -1; c_topo = -1;
+                    c_sten = -1; c_sfunc = -1; c_smask = -1; c_sref = -1;
+                    c_pc_valid = 0;
                 }
             } else if (fbo_src && fbo_src->has_ge_draws && fbo_src != cur_fbo) {
                 vk_transition_image(cmd, fbo_src->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
@@ -2493,7 +2496,10 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 in_pass = 1;
                 p_vkCmdBindVertexBuffers(cmd, 0, 1, &fr->vbuf, &vb_off);
                 cur_pipe = VK_NULL_HANDLE; cur_ds = VK_NULL_HANDLE;
-                c_sx0 = -1; c_ztest = -1; c_cull = -1; c_topo = -1; c_sten = -1; c_pc_valid = 0;
+                c_sx0 = -1; c_ztest = -1; c_zwrite = -1; c_zfunc = -1;
+                c_cull = -1; c_cdir = -1; c_topo = -1;
+                c_sten = -1; c_sfunc = -1; c_smask = -1; c_sref = -1;
+                c_pc_valid = 0;
                 if (is_full_clear) {
                     cur_fbo->has_ge_draws = 1;
                     g_last_fbo = cur_fbo;
@@ -2586,15 +2592,13 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             c_topo = (int)c->prim_topo;
         }
 
-        /* Dynamic cull mode */
-        int want_cull = (!st->clear && st->cull_enable) ? 1 : 0;
-        if (want_cull != c_cull || (want_cull && st->cull_dir != c_cdir)) {
-            p_vkCmdSetCullMode(cmd, want_cull ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
-            if (want_cull) {
-                p_vkCmdSetFrontFace(cmd, st->cull_dir ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
-                c_cdir = st->cull_dir;
-            }
-            c_cull = want_cull;
+        /* Dynamic cull mode: backface culling is already performed accurately in
+         * 2D screen space by vk_tri_culled_2d() (matching render_gles.c), and our
+         * Vulkan vertex shader flips Y (-a_pos.y), so keep GPU culling disabled. */
+        if (c_cull != 0) {
+            p_vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
+            p_vkCmdSetFrontFace(cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+            c_cull = 0;
         }
 
         /* Dynamic depth & stencil */
