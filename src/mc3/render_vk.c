@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* ---- Vulkan dynamic function table -------------------------------------- */
 
@@ -2841,7 +2842,62 @@ static void vk_present(void) {
             pthread_mutex_unlock(&g_vram_mutex);
         }
     }
-    if (frame_draws > 0 || !g_ever_had_ge_draws) {
+    uint64_t vb = psp_display_vblanks();
+    static uint64_t last_tel_vb = UINT64_MAX;
+    int is_new_vb = (vb != last_tel_vb);
+    if (is_new_vb) last_tel_vb = vb;
+    int had_draws = (frame_draws > 0);
+
+    double pace_wait_ms = 0.0;
+    static int s_unpaced = -1;
+    if (s_unpaced < 0) s_unpaced = (getenv("MC3_UNPACED") != NULL);
+    if (!s_unpaced) {
+        static uint64_t next_present_us = 0;
+        static uint64_t last_paced_vblank = UINT64_MAX;
+        static uint64_t last_draw_vb = UINT64_MAX;
+        int should_pace = 0;
+        if (is_new_vb && vb != last_paced_vblank) {
+            should_pace = 1;
+            last_paced_vblank = vb;
+        } else if (had_draws) {
+            if (vb == last_draw_vb) should_pace = 1;
+            last_draw_vb = vb;
+        }
+        if (should_pace) {
+            int in_ge_worker = psp_ge_in_worker();
+            uint64_t now_us = vk_now_us();
+            if (next_present_us == 0) {
+                next_present_us = now_us + 16667ULL;
+            } else {
+                uint64_t w0 = now_us;
+                int yielded = 0;
+                while (now_us < next_present_us && !psp_exit_requested()) {
+                    uint64_t rem = next_present_us - now_us;
+                    if (in_ge_worker) {
+                        if (rem > 250ULL) usleep((useconds_t)(rem - 150ULL));
+                        else break;
+                    } else if (rem > 2000ULL) {
+                        psp_threadman_yield();
+                    } else if (rem > 250ULL) {
+                        psp_threadman_sleep_us(rem - 150ULL);
+                    } else {
+                        psp_threadman_yield_now();
+                        break;
+                    }
+                    yielded = 1;
+                    now_us = vk_now_us();
+                }
+                if (!yielded && !in_ge_worker) psp_threadman_yield_now();
+                pace_wait_ms = (double)(now_us - w0) / 1000.0;
+                next_present_us += 16667ULL;
+                if (next_present_us < now_us) {
+                    next_present_us = now_us + 16667ULL;
+                }
+            }
+        }
+    }
+
+    if (had_draws || (is_new_vb && !g_ever_had_ge_draws)) {
         static uint64_t prev_pres_us = 0, prev_ge_us = 0, prev_lists = 0, prev_bb_t = 0, prev_bb_c = 0;
         uint64_t now_p = vk_now_us();
         double ft_ms = prev_pres_us ? ((double)(now_p - prev_pres_us) / 1000.0) : 16.667;
@@ -2850,7 +2906,7 @@ static void vk_present(void) {
         uint64_t cur_lists = psp_ge_lists();
         uint64_t cur_bb_t = psp_ge_bbox_tested();
         uint64_t cur_bb_c = psp_ge_bbox_culled();
-        mc3_telemetry_on_guest_frame(ft_ms, (double)(cur_ge_us - prev_ge_us) / 1000.0, 0.0,
+        mc3_telemetry_on_guest_frame(ft_ms, (double)(cur_ge_us - prev_ge_us) / 1000.0, pace_wait_ms,
                                      frame_draws, frame_verts,
                                      cur_lists - prev_lists, cur_bb_t - prev_bb_t, cur_bb_c - prev_bb_c);
         prev_ge_us = cur_ge_us; prev_lists = cur_lists; prev_bb_t = cur_bb_t; prev_bb_c = cur_bb_c;

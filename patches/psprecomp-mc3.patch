@@ -6340,10 +6340,10 @@ index d5b7acc..4734063 100644
      psp_hle_register(0x6A8C3CD5, "sceAtrac3plus", "sceAtracDecodeData",        hle_AtracDecodeData);
 diff --git c/src/hle/mpeg_ffmpeg.c w/src/hle/mpeg_ffmpeg.c
 new file mode 100644
-index 0000000..ea21c1d
+index 0000000..d21e218
 --- /dev/null
 +++ w/src/hle/mpeg_ffmpeg.c
-@@ -0,0 +1,795 @@
+@@ -0,0 +1,802 @@
 +#include "mpeg_ffmpeg.h"
 +
 +#include <pthread.h>
@@ -6593,6 +6593,13 @@ index 0000000..ea21c1d
 +        if (!codec) return -1;
 +        g_codec_ctx = avcodec_alloc_context3(codec);
 +        if (!g_codec_ctx) return -1;
++        /* Single-thread / low-delay decode avoids FFmpeg's 4-frame multithread
++         * buffering bursts (which caused 1ms/135ms sawtooth FMV frametimes). */
++        g_codec_ctx->thread_count = 1;
++        g_codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
++#if defined(__aarch64__)
++        g_codec_ctx->skip_loop_filter = AVDISCARD_NONREF;
++#endif
 +        if (avcodec_open2(g_codec_ctx, codec, NULL) < 0) {
 +            avcodec_free_context(&g_codec_ctx);
 +            return -1;
@@ -6620,7 +6627,7 @@ index 0000000..ea21c1d
 +        g_sws_ctx,
 +        g_frame->width, g_frame->height, (enum AVPixelFormat)g_frame->format,
 +        PSP_MPEG_WIDTH, PSP_MPEG_HEIGHT, AV_PIX_FMT_RGBA,
-+        SWS_BILINEAR, NULL, NULL, NULL);
++        SWS_FAST_BILINEAR, NULL, NULL, NULL);
 +    if (!g_sws_ctx) return -1;
 +
 +    uint8_t *dst_slices[1] = { g_rgba_buf };
