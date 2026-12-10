@@ -2086,11 +2086,12 @@ static void vk_draw_exec(int prim, const psp_vertex *v, int count, const psp_dra
     vk_stage_push_cmd(topo, first_vert, vcount, push_st, fb_addr);
 }
 
-/* Multipass car batching (opt-in via MC3_MP_BATCH=1; disabled by default on Vulkan
- * to preserve exact original PSP draw/stencil order). */
+/* Multipass car batching (opt-out via MC3_NO_MP_BATCH=1).
+ * Strictly excludes stencil-enabled and alpha-blended base passes so road/car
+ * reflections and stencil masks always keep exact original PSP draw order. */
 static void vk_stage_batch_multipass(vk_frame_list *fl) {
     static int s_mp_en = -1;
-    if (s_mp_en < 0) s_mp_en = (getenv("MC3_MP_BATCH") != NULL);
+    if (s_mp_en < 0) s_mp_en = (getenv("MC3_NO_MP_BATCH") == NULL);
     if (!s_mp_en || fl->cmd_count < 4u) return;
     static vk_vert *s_mp_verts = NULL;
     static uint32_t s_mp_vcap = 0;
@@ -2101,7 +2102,7 @@ static void vk_stage_batch_multipass(vk_frame_list *fl) {
         int p = 0;
         uint32_t run_k = 0;
         if (!c0->is_raw && !c0->st.clear && c0->prim_topo == 0 && c0->mt_count == 0 &&
-            c0->st.ztest && c0->st.zwrite) {
+            c0->st.ztest && c0->st.zwrite && !c0->st.blend && !c0->st.stencil_enable) {
             for (int cand_p = 4; cand_p >= 2 && p == 0; cand_p--) {
                 if (i + (uint32_t)(cand_p * 2) > n) continue;
                 int ok = 1;
@@ -2110,7 +2111,7 @@ static void vk_stage_batch_multipass(vk_frame_list *fl) {
                     const vk_cmd *cq = &fl->cmds[i + (uint32_t)q];
                     if (cq->is_raw || cq->first_vert != expect_v ||
                         cq->target_addr != c0->target_addr || cq->prim_topo != 0 ||
-                        cq->mt_count != 0 ||
+                        cq->mt_count != 0 || cq->st.stencil_enable ||
                         !cq->st.blend || !cq->st.ztest || cq->st.zfunc != c0->st.zfunc) {
                         ok = 0; break;
                     }

@@ -1315,7 +1315,7 @@ index b8bd7f7..3b77eac 100644
      psp_ret((uint32_t)g_vblank_count);
  }
 diff --git c/src/hle/ge.c w/src/hle/ge.c
-index 09b9185..9236fbc 100644
+index 09b9185..1c9bea7 100644
 --- c/src/hle/ge.c
 +++ w/src/hle/ge.c
 @@ -24,6 +24,10 @@
@@ -3986,7 +3986,7 @@ index 09b9185..9236fbc 100644
 +        static float s_cull_ndc = -1.0f;
 +        if (s_cull_ndc < 0.0f) {
 +            const char *e = getenv("MC3_CULL_NDC");
-+            s_cull_ndc = (e && *e) ? strtof(e, NULL) : 0.015f;
++            s_cull_ndc = (e && *e) ? strtof(e, NULL) : 0.03f;
 +        }
 +        const float w_min = c3 - e3;
 +        const float w_max = c3 + e3;
@@ -5423,7 +5423,7 @@ index 0b81a4b..6148c7b 100644
      psp_hle_register(0xB29DDF9C, "IoFileMgrForUser", "sceIoDopen",        hle_Dopen);
      psp_hle_register(0xE3EB004C, "IoFileMgrForUser", "sceIoDread",        hle_Dread);
 diff --git c/src/hle/misc.c w/src/hle/misc.c
-index d5b7acc..5fbe716 100644
+index d5b7acc..00e2456 100644
 --- c/src/hle/misc.c
 +++ w/src/hle/misc.c
 @@ -9,12 +9,15 @@
@@ -5655,11 +5655,11 @@ index d5b7acc..5fbe716 100644
 +            if (buf_before == 0u) {
 +                g_audio_underruns_hle++;
 +                s_extra_cushion += 768u;
-+                if (s_extra_cushion > 3072u) s_extra_cushion = 3072u;
++                if (s_extra_cushion > 4096u) s_extra_cushion = 4096u;
 +                s_healthy_streak = 0u;
 +            } else if (buf_before < 1024u) {
 +                s_extra_cushion += 384u;
-+                if (s_extra_cushion > 3072u) s_extra_cushion = 3072u;
++                if (s_extra_cushion > 4096u) s_extra_cushion = 4096u;
 +                s_healthy_streak = 0u;
 +            } else if (buf_before > g_audio2_samples + 512u && s_extra_cushion > 1024u) {
 +                if (++s_healthy_streak >= 64u) {
