@@ -2086,12 +2086,13 @@ static void vk_draw_exec(int prim, const psp_vertex *v, int count, const psp_dra
     vk_stage_push_cmd(topo, first_vert, vcount, push_st, fb_addr);
 }
 
-/* Multipass car batching (opt-out via MC3_NO_MP_BATCH=1).
- * Strictly excludes stencil-enabled and alpha-blended base passes so road/car
- * reflections and stencil masks always keep exact original PSP draw order. */
+/* Multipass batching disabled permanently by default (opt-in via MC3_MP_BATCH=1):
+ * reordering opaque+blended pairs (A0,B0,A1,B1 -> A0,A1,B0,B1) moves underground
+ * building reflection walls ahead of road asphalt, causing Z-buffer holes/slabs
+ * in the street. Mali-G31 Vulkan has ample GPU headroom (~6ms) without it. */
 static void vk_stage_batch_multipass(vk_frame_list *fl) {
     static int s_mp_en = -1;
-    if (s_mp_en < 0) s_mp_en = (getenv("MC3_NO_MP_BATCH") == NULL);
+    if (s_mp_en < 0) s_mp_en = (getenv("MC3_MP_BATCH") != NULL);
     if (!s_mp_en || fl->cmd_count < 4u) return;
     static vk_vert *s_mp_verts = NULL;
     static uint32_t s_mp_vcap = 0;
