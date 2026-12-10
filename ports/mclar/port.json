@@ -1,8 +1,8 @@
 {
-  "name": "midnight-club-lar",
-  "title": "Midnight Club: L.A. Remix",
+  "name": "mclar",
+  "title": "Midnight Club - L.a. Remix",
   "category": "racing",
-  "exec": "./Midnight Club - L.A. Remix.sh",
+  "exec": "./mclar.sh",
   "platforms": ["r36s"],
   "arch": "aarch64",
   "gles": true,

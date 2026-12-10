@@ -1,5 +1,5 @@
 #!/bin/sh
-# Midnight Club: L.A. Remix (USA) — PortMaster launch script
+# Midnight Club - L.a. Remix (USA) — PortMaster launch script
 #
 # This script launches the statically-recompiled PSP port on PortMaster.
 # The user must supply their own decrypted EBOOT.ELF (see README.md).
@@ -17,12 +17,12 @@
 set -eu
 
 # Resolve the port root directory (works whether this script sits in
-# /roms/ports/ or inside /roms/ports/midnight-club-lar/).
+# /roms/ports/ or inside /roms/ports/mclar/).
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 if [ -x "$SCRIPT_DIR/mc3" ]; then
     PORT_ROOT="$SCRIPT_DIR"
-elif [ -x "$SCRIPT_DIR/midnight-club-lar/mc3" ]; then
-    PORT_ROOT="$SCRIPT_DIR/midnight-club-lar"
+elif [ -x "$SCRIPT_DIR/mclar/mc3" ]; then
+    PORT_ROOT="$SCRIPT_DIR/mclar"
 else
     PORT_ROOT="$SCRIPT_DIR"
 fi

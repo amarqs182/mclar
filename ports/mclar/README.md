@@ -1,4 +1,4 @@
-# Midnight Club: L.A. Remix (USA) — PortMaster Port
+# Midnight Club - L.a. Remix — PortMaster Port
 
 Statically recompiled port of Midnight Club: L.A. Remix (USA) for PSP, built
 with [psprecomp](https://github.com/sp00nznet/psprecomp) (v0.5.0, MIT). The
@@ -23,20 +23,21 @@ against a reimplementation of the PSP firmware surface (`sceKernel*`,
 1. Copy this port directory to your PortMaster `ports/` folder:
 
    ```
-   ports/midnight-club-lar/
+   ports/mclar/
    ```
 
-2. Copy the root launcher `ports/Midnight Club - L.A. Remix.sh` into the
-   device's `ports/` directory as well. PortMaster scans launchers there; the
-   root launcher delegates to `midnight-club-lar/Midnight Club - L.A. Remix.sh`.
+2. Copy the root launcher `ports/Midnight Club - L.a. Remix.sh` into the
+   device's `ports/` directory as well. PortMaster/EmulationStation scans
+   launchers there (named for ScreenScraper); the root launcher delegates to
+   `mclar/mclar.sh`.
 
 3. Build the `mc3` binary for aarch64 (see "Building" below) and place it at
-   `ports/midnight-club-lar/mc3`.
+   `ports/mclar/mc3`.
 
 4. Place your **decrypted** `EBOOT.ELF` where the launch script can find it
    (see "Launching" below).
 5. Extract your own disc's `PSP_GAME` directory into
-   `ports/midnight-club-lar/data/disc/PSP_GAME/`. Keep the original directory
+   `ports/mclar/data/disc/PSP_GAME/`. Keep the original directory
    structure, including `USRDIR/PCODE.TXT` and the other game data files.
 
 5. Launch from the PortMaster GUI.
@@ -56,15 +57,15 @@ from `PSP_GAME/SYSDIR/EBOOT.BIN` on the disc.
 The launch script looks for `EBOOT.ELF` in:
 
 1. `$MC3_EBOOT` (environment variable)
-2. `ports/midnight-club-lar/../userdata/EBOOT.ELF`
-3. `ports/midnight-club-lar/../bios/EBOOT.ELF`
-4. `ports/midnight-club-lar/EBOOT.ELF`
-5. `ports/midnight-club-lar/data/disc/PSP_GAME/SYSDIR/EBOOT.ELF`
-6. `ports/midnight-club-lar/data/PSP_GAME/SYSDIR/EBOOT.ELF`
+2. `ports/mclar/../userdata/EBOOT.ELF`
+3. `ports/mclar/../bios/EBOOT.ELF`
+4. `ports/mclar/EBOOT.ELF`
+5. `ports/mclar/data/disc/PSP_GAME/SYSDIR/EBOOT.ELF`
+6. `ports/mclar/data/PSP_GAME/SYSDIR/EBOOT.ELF`
 7. `~/mc3/EBOOT.ELF`
 
 PSP `disc0:/...` file paths are read from
-`ports/midnight-club-lar/data/disc/...` by default. Set `MC3_DATA` to another
+`ports/mclar/data/disc/...` by default. Set `MC3_DATA` to another
 data root if needed; that root must contain a `disc/PSP_GAME/` directory.
 
 You can override the render backend with `$MC3_RENDER`:
@@ -76,7 +77,7 @@ You can override the render backend with `$MC3_RENDER`:
 Example:
 
 ```sh
-MC3_EBOOT=/path/to/EBOOT.ELF MC3_RENDER=gles32 ./ports/midnight-club-lar/"Midnight Club - L.A. Remix.sh"
+MC3_EBOOT=/path/to/EBOOT.ELF MC3_RENDER=vulkan ./ports/mclar/mclar.sh
 ```
 
 ## Building
@@ -96,7 +97,7 @@ cmake -S . -B build-aarch64 -G Ninja \
 cmake --build build-aarch64 -j6 --target mc3
 
 # Copy the binary into the port
-cp build-aarch64/src/mc3/mc3 ports/midnight-club-lar/mc3
+cp build-aarch64/src/mc3/mc3 ports/mclar/mc3
 ```
 
 The host build (for testing without a device) uses native SDL2/GLES:
