@@ -97,7 +97,7 @@ if [ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
     echo 1416000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null || true
     echo performance > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
     echo simple_ondemand > /sys/class/devfreq/ff400000.gpu/governor 2>/dev/null || true
-    echo 600000000 > /sys/class/devfreq/ff400000.gpu/max_freq 2>/dev/null || true
+    echo 400000000 > /sys/class/devfreq/ff400000.gpu/max_freq 2>/dev/null || true
     echo performance > /sys/class/devfreq/dmc/governor 2>/dev/null || true
 elif command -v perfmax >/dev/null 2>&1; then
     sudo perfmax performance >/dev/null 2>&1 || true

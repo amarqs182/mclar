@@ -3602,7 +3602,10 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         pc.tex_env_at[0] = (float)(st->tex_env & 0xFFu) / 255.0f;
         pc.tex_env_at[1] = (float)((st->tex_env >> 8) & 0xFFu) / 255.0f;
         pc.tex_env_at[2] = (float)((st->tex_env >> 16) & 0xFFu) / 255.0f;
-        pc.tex_env_at[3] = 0.0f;
+        pc.tex_env_at[3] = (fbo_src && fbo_src->has_ge_draws &&
+                            (pc.fbo_uv[0] < 0.999f || pc.fbo_uv[1] < 0.999f))
+                         ? (float)(1 + (st->tex_clamp_u ? 2 : 0) + (st->tex_clamp_v ? 4 : 0))
+                         : 0.0f;
         pc.flags[0] = st->tex_func;
         pc.flags[1] = st->tex_alpha;
         pc.flags[2] = st->tex_double;

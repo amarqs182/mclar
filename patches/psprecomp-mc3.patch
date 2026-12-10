@@ -1315,7 +1315,7 @@ index b8bd7f7..3b77eac 100644
      psp_ret((uint32_t)g_vblank_count);
  }
 diff --git c/src/hle/ge.c w/src/hle/ge.c
-index 09b9185..d8df7d9 100644
+index 09b9185..81ce373 100644
 --- c/src/hle/ge.c
 +++ w/src/hle/ge.c
 @@ -24,6 +24,10 @@
@@ -4577,13 +4577,18 @@ index 09b9185..d8df7d9 100644
  }
  
  /* The framebuffer is always in eDRAM. Games send FBP relative to it, so a high
-@@ -589,24 +3349,51 @@ static uint32_t fb_vram(void) { return PSP_VRAM_BASE | (g_ge.fbp & (PSP_VRAM_SIZ
+@@ -588,28 +3348,60 @@ static uint32_t fb_vram(void) { return PSP_VRAM_BASE | (g_ge.fbp & (PSP_VRAM_SIZ
+  * The budget is not paranoia: a list whose JUMP forms a cycle is a normal
   * intermediate state while the CPU is still writing, and without a bound a
   * malformed or partially-written list hangs the host with no diagnostic. */
++int psp_ge_in_worker(void);
++
  static void run_list(ge_queue *q) {
 -    uint32_t stack[GE_STACK];
 -    int sp = 0;
-     uint64_t budget = 1u << 22;
+-    uint64_t budget = 1u << 22;
++    uint64_t budget = 1u << 18;
++    uint32_t no_prim_cmds = 0;
 +    uint64_t t0 = ge_now_us();
 +    const uint32_t *lp = NULL;
 +    uint32_t lp_rem = 0;
@@ -4622,7 +4627,8 @@ index 09b9185..d8df7d9 100644
          q->list += 4;
          g_ge.commands++;
 -        if (trace_frame()) fprintf(stderr, "GE @%08X %02X %06X\n", q->list - 4, cmd, arg);
-+        if ((g_ge.commands & 255u) == 255u) psp_threadman_yield_if_higher_prio();
++        if (++no_prim_cmds >= 16384u) break; /* break out of JUMP/NOP spin cycles in <2ms */
++        if (!psp_ge_in_worker() && (g_ge.commands & 255u) == 255u) psp_threadman_yield_if_higher_prio();
 +        if (do_trace) fprintf(stderr, "GE @%08X %02X %06X\n", q->list - 4, cmd, arg);
  
          switch (cmd) {
@@ -4633,10 +4639,16 @@ index 09b9185..d8df7d9 100644
              break;
  
          case GE_PRIM: {
-@@ -624,25 +3411,70 @@ static void run_list(ge_queue *q) {
++            no_prim_cmds = 0;
+             uint32_t type  = (arg >> 16) & 7;
+             uint32_t count = arg & 0xFFFF;
+             g_ge.prims[type]++;
+@@ -624,25 +3416,76 @@ static void run_list(ge_queue *q) {
              g_ge.prims[3]++;
              break;
  
+-        case GE_JUMP:
+-            q->list = (q->base | (arg & 0xFFFFFC));
 +        case GE_BBOX: {
 +            g_ge.bbox_tested++;
 +            uint32_t count = arg & 0xFFFFu;
@@ -4674,14 +4686,19 @@ index 09b9185..d8df7d9 100644
 +            }
 +            if (isz) g_ge.iaddr += count * (uint32_t)isz;
 +            else if (stride > 0) g_ge.vaddr += count * (uint32_t)stride;
-+            break;
+             break;
 +        }
 +
-         case GE_JUMP:
--            q->list = (q->base | (arg & 0xFFFFFC));
-+            q->list = (q->base | (arg & 0xFFFFFC)) + q->offset;
++        case GE_JUMP: {
++            uint32_t next = (q->base | (arg & 0xFFFFFC)) + q->offset;
++            if (next == q->list - 4u) {
++                q->list = next;
++                goto list_break; /* self-jump spin waiting for CPU patch */
++            }
++            q->list = next;
 +            lp_rem = 0;
-             break;
++            break;
++        }
          case GE_CALL:
 -            if (sp < GE_STACK) stack[sp++] = q->list;
 -            q->list = (q->base | (arg & 0xFFFFFC));
@@ -4712,7 +4729,7 @@ index 09b9185..d8df7d9 100644
              if (cmd == GE_FINISH) {
                  g_ge.finishes++;
                  if (psp_render_current() && psp_render_current()->present)
-@@ -661,8 +3493,8 @@ static void run_list(ge_queue *q) {
+@@ -661,8 +3504,8 @@ static void run_list(ge_queue *q) {
              break;
  
          case GE_BASE:        q->base = (arg & 0xFF0000) << 8; break;
@@ -4723,7 +4740,7 @@ index 09b9185..d8df7d9 100644
  
          case GE_VTYPE: g_ge.vtype = arg; break;
          case GE_FBP:
-@@ -681,23 +3513,36 @@ static void run_list(ge_queue *q) {
+@@ -681,23 +3524,36 @@ static void run_list(ge_queue *q) {
              break;
  
          case GE_WMS:   g_xf.wi = (int)(arg & 0xF); break;
@@ -4769,7 +4786,7 @@ index 09b9185..d8df7d9 100644
          case GE_ABE:   g_ds.blend = arg & 1; break;
          case GE_ATE:   g_ds.atest = arg & 1; break;
          case GE_SHADE: g_ds.gouraud = arg & 1; break;
-@@ -715,8 +3560,8 @@ static void run_list(ge_queue *q) {
+@@ -715,8 +3571,8 @@ static void run_list(ge_queue *q) {
          case GE_ZTE:    g_ds.ztest = arg & 1; break;
          case GE_ZTST:   g_ds.zfunc = (int)(arg & 7); break;
          case GE_ZMSK:   g_ds.zwrite = !(arg & 1); break;
@@ -4780,7 +4797,7 @@ index 09b9185..d8df7d9 100644
          case GE_ZBP:
          case GE_ZBW:
              if (cmd == GE_ZBP) g_zbp = arg; else g_zbw = arg;
-@@ -740,6 +3585,14 @@ static void run_list(ge_queue *q) {
+@@ -740,6 +3596,14 @@ static void run_list(ge_queue *q) {
              break;
          case GE_TMODE: g_ds.tex_swizzle = arg & 1; break;
          case GE_TPSM:  g_ds.tex_fmt = (int)(arg & 0xF); break;
@@ -4795,7 +4812,7 @@ index 09b9185..d8df7d9 100644
          case GE_TWRAP:
              g_ds.tex_clamp_u = arg & 1;
              g_ds.tex_clamp_v = (arg >> 8) & 1;
-@@ -750,6 +3603,9 @@ static void run_list(ge_queue *q) {
+@@ -750,6 +3614,9 @@ static void run_list(ge_queue *q) {
              g_ds.tex_double = (arg >> 16) & 1;
              break;
          case GE_TEC:   g_ds.tex_env = arg; break;
@@ -4805,7 +4822,7 @@ index 09b9185..d8df7d9 100644
  
          /* The CLUT is copied into the GE when CLOAD runs, so a game may
           * rewrite the memory afterwards. CBPH carries bits 24-27. */
-@@ -758,7 +3614,13 @@ static void run_list(ge_queue *q) {
+@@ -758,7 +3625,13 @@ static void run_list(ge_queue *q) {
          case GE_CLOAD: {
              uint32_t n = (arg & 0x3F) * 32u;
              if (n > sizeof g_clut) n = sizeof g_clut;
@@ -4820,7 +4837,7 @@ index 09b9185..d8df7d9 100644
              break;
          }
          case GE_CMODE:
-@@ -782,6 +3644,16 @@ static void run_list(ge_queue *q) {
+@@ -782,6 +3655,16 @@ static void run_list(ge_queue *q) {
              g_ds.atest_ref = (int)((arg >> 8) & 0xFF);
              g_ds.atest_mask = (int)((arg >> 16) & 0xFF);
              break;
@@ -4837,7 +4854,7 @@ index 09b9185..d8df7d9 100644
          case GE_ALPHA:
              g_ds.blend_src = (int)(arg & 0xF);
              g_ds.blend_dst = (int)((arg >> 4) & 0xF);
-@@ -789,12 +3661,16 @@ static void run_list(ge_queue *q) {
+@@ -789,12 +3672,16 @@ static void run_list(ge_queue *q) {
              break;
          case GE_SFIX:  g_ds.blend_sfix = arg; break;
          case GE_DFIX:  g_ds.blend_dfix = arg; break;
@@ -4857,15 +4874,16 @@ index 09b9185..d8df7d9 100644
              /* A real state command we do not decode individually. Counted --
               * and, for the first few, named. "240 commands not individually
               * decoded" hides whether the game is configuring a draw or just
-@@ -806,6 +3682,7 @@ static void run_list(ge_queue *q) {
+@@ -806,6 +3693,8 @@ static void run_list(ge_queue *q) {
              break;
          }
      }
++list_break:
 +    g_ge.run_list_us += ge_now_us() - t0;
  }
  
  /* ---- the calls ----------------------------------------------------------- */
-@@ -816,11 +3693,252 @@ static ge_queue *find_queue(uint32_t id) {
+@@ -816,11 +3705,252 @@ static ge_queue *find_queue(uint32_t id) {
      return NULL;
  }
  
@@ -5121,7 +5139,7 @@ index 09b9185..d8df7d9 100644
  
      memset(q, 0, sizeof *q);
      q->id    = g_next_id++;
-@@ -829,10 +3947,20 @@ static void enqueue(int head) {
+@@ -829,10 +3959,20 @@ static void enqueue(int head) {
      q->used  = 1;
      (void)head;
  
@@ -5146,7 +5164,7 @@ index 09b9185..d8df7d9 100644
      run_list(q);
      psp_ret(q->id);
  }
-@@ -841,6 +3969,8 @@ static void hle_ListEnQueue(void)     { enqueue(0); }
+@@ -841,6 +3981,8 @@ static void hle_ListEnQueue(void)     { enqueue(0); }
  static void hle_ListEnQueueHead(void) { enqueue(1); }
  
  static void hle_ListUpdateStallAddr(void) {
@@ -5155,7 +5173,7 @@ index 09b9185..d8df7d9 100644
      uint32_t id = psp_arg(0);
      ge_queue *q = find_queue(id);
      if (!q) {
-@@ -851,16 +3981,32 @@ static void hle_ListUpdateStallAddr(void) {
+@@ -851,16 +3993,32 @@ static void hle_ListUpdateStallAddr(void) {
          return;
      }
      q->stall = psp_arg(1) & ~3u;
@@ -5411,7 +5429,7 @@ index 0b81a4b..6148c7b 100644
      psp_hle_register(0xB29DDF9C, "IoFileMgrForUser", "sceIoDopen",        hle_Dopen);
      psp_hle_register(0xE3EB004C, "IoFileMgrForUser", "sceIoDread",        hle_Dread);
 diff --git c/src/hle/misc.c w/src/hle/misc.c
-index d5b7acc..39edaa2 100644
+index d5b7acc..5fbe716 100644
 --- c/src/hle/misc.c
 +++ w/src/hle/misc.c
 @@ -9,12 +9,15 @@
@@ -5615,7 +5633,7 @@ index d5b7acc..39edaa2 100644
  
  /* The sample count a channel outputs per call. It is set at reserve time and
   * changed here; ignoring the change left WTF's channel at its reserved length,
-@@ -358,21 +461,101 @@ static void hle_Output2ChangeLength(void) {
+@@ -358,21 +461,118 @@ static void hle_Output2ChangeLength(void) {
      if (samples) g_audio2_samples = samples;
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
@@ -5632,15 +5650,32 @@ index d5b7acc..39edaa2 100644
 +    const uint64_t play_us = (uint64_t)g_audio2_samples * 1000000u / 44100u;
 +#if PSPRECOMP_REAL_THREADS
 +    if (g_audio_buffered_fn) {
-+        /* Real PSP sceAudioOutput2OutputBlocking is double-buffered:
-+         * keep 1 full block (g_audio2_samples) + 768 smps (~17ms cushion over
-+         * 10.67ms PipeWire quantum) so MC3SoundThread mixes while the current
-+         * block plays with ~45ms average latency and zero in-game underruns. */
-+        uint32_t target = g_audio2_samples + 768u;
-+        if (target < 1536u) target = 1536u;
-+        if (buf_before == 0u && g_audio_blocks > 4u) {
-+            g_audio_underruns_hle++;
++        /* Real PSP sceAudioOutput2OutputBlocking is double-buffered with an
++         * adaptive cushion: default +1024 smps (~70ms total target) for crisp
++         * 30fps latency, expanding up to +3072 smps (~116ms) automatically
++         * whenever buf_before dips below 1024 smps (e.g. heavy 18-20fps races
++         * or mode transitions) and gently decaying back when smooth. */
++        static uint32_t s_extra_cushion = 1024u;
++        static uint32_t s_healthy_streak = 0u;
++        if (g_audio_blocks > 4u) {
++            if (buf_before == 0u) {
++                g_audio_underruns_hle++;
++                s_extra_cushion += 768u;
++                if (s_extra_cushion > 3072u) s_extra_cushion = 3072u;
++                s_healthy_streak = 0u;
++            } else if (buf_before < 1024u) {
++                s_extra_cushion += 384u;
++                if (s_extra_cushion > 3072u) s_extra_cushion = 3072u;
++                s_healthy_streak = 0u;
++            } else if (buf_before > g_audio2_samples + 512u && s_extra_cushion > 1024u) {
++                if (++s_healthy_streak >= 64u) {
++                    s_healthy_streak = 0u;
++                    s_extra_cushion = (s_extra_cushion > 1088u) ? (s_extra_cushion - 64u) : 1024u;
++                }
++            }
 +        }
++        uint32_t target = g_audio2_samples + s_extra_cushion;
++        if (target < 1536u) target = 1536u;
 +        int yielded = 0;
 +        while (!psp_exit_requested() && g_audio_buffered_fn(8) >= target) {
 +            yielded = 1;
@@ -5724,7 +5759,7 @@ index d5b7acc..39edaa2 100644
  } atrac_slot;
  static atrac_slot g_atrac[MAX_ATRAC];
  
-@@ -381,21 +564,111 @@ static atrac_slot *atrac_get(int32_t id) {
+@@ -381,21 +581,111 @@ static atrac_slot *atrac_get(int32_t id) {
      return &g_atrac[id];
  }
  
@@ -5845,7 +5880,7 @@ index d5b7acc..39edaa2 100644
          psp_ret((uint32_t)i);
          return;
      }
-@@ -405,7 +678,8 @@ static void hle_AtracSetDataAndGetID(void) {
+@@ -405,7 +695,8 @@ static void hle_AtracSetDataAndGetID(void) {
  static void hle_AtracReleaseAtracID(void) {
      atrac_slot *s = atrac_get((int32_t)psp_arg(0));
      if (!s) { psp_ret(0x80630004u); return; }
@@ -5855,7 +5890,7 @@ index d5b7acc..39edaa2 100644
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
-@@ -416,21 +690,92 @@ static void hle_AtracDecodeData(void) {
+@@ -416,21 +707,92 @@ static void hle_AtracDecodeData(void) {
      uint32_t out_n       = psp_arg(2);
      uint32_t out_end     = psp_arg(3);
      uint32_t out_remain  = psp_arg(4);
@@ -5959,7 +5994,7 @@ index d5b7acc..39edaa2 100644
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
-@@ -438,7 +783,7 @@ static void hle_AtracGetRemainFrame(void) {
+@@ -438,7 +800,7 @@ static void hle_AtracGetRemainFrame(void) {
      atrac_slot *s = atrac_get((int32_t)psp_arg(0));
      uint32_t out_remain = psp_arg(1);
      if (!s) { psp_ret(0x80630004u); return; }
@@ -5968,7 +6003,7 @@ index d5b7acc..39edaa2 100644
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
-@@ -448,15 +793,53 @@ static void hle_AtracGetStreamDataInfo(void) {
+@@ -448,15 +810,53 @@ static void hle_AtracGetStreamDataInfo(void) {
      uint32_t write_ptr = psp_arg(1);
      uint32_t avail_ptr = psp_arg(2);
      uint32_t roff_ptr  = psp_arg(3);
@@ -6025,7 +6060,7 @@ index d5b7acc..39edaa2 100644
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
-@@ -472,7 +855,7 @@ static void hle_AtracGetBitrate(void) {
+@@ -472,7 +872,7 @@ static void hle_AtracGetBitrate(void) {
      atrac_slot *s = atrac_get((int32_t)psp_arg(0));
      uint32_t out_br = psp_arg(1);
      if (!s) { psp_ret(0x80630004u); return; }
@@ -6034,7 +6069,7 @@ index d5b7acc..39edaa2 100644
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
-@@ -483,7 +866,7 @@ static void hle_AtracSetLoopNum(void) {
+@@ -483,7 +883,7 @@ static void hle_AtracSetLoopNum(void) {
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
@@ -6043,7 +6078,7 @@ index d5b7acc..39edaa2 100644
  
  static int g_msg_dialog_status = 0;
  static int g_savedata_status = 0;
-@@ -517,12 +900,134 @@ static void hle_UtilityMsgDialogGetStatus(void) {
+@@ -517,12 +917,134 @@ static void hle_UtilityMsgDialogGetStatus(void) {
      psp_ret((uint32_t)st);
  }
  
@@ -6180,7 +6215,7 @@ index d5b7acc..39edaa2 100644
          psp_write32(p + 0x1Cu, res);
      }
      g_savedata_status = 2;
-@@ -544,7 +1049,36 @@ static void hle_UtilitySavedataGetStatus(void) {
+@@ -544,7 +1066,36 @@ static void hle_UtilitySavedataGetStatus(void) {
  
  static void hle_UtilityOskInitStart(void) {
      uint32_t p = psp_arg(0);
@@ -6218,7 +6253,7 @@ index d5b7acc..39edaa2 100644
      g_osk_status = 2;
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
-@@ -563,12 +1097,24 @@ static void hle_UtilityOskGetStatus(void) {
+@@ -563,12 +1114,24 @@ static void hle_UtilityOskGetStatus(void) {
  }
  
  static void hle_UtilityGetSystemParamInt(void) {
@@ -6244,7 +6279,7 @@ index d5b7acc..39edaa2 100644
  static void hle_MpegRingbufferQueryMemSize(void) {
      int32_t packets = (int32_t)psp_arg(0);
      psp_ret((uint32_t)((packets > 0 ? packets : 1) * 2048));
-@@ -599,6 +1145,7 @@ static void hle_MpegCreate(void) {
+@@ -599,6 +1162,7 @@ static void hle_MpegCreate(void) {
      uint32_t mpeg = psp_arg(0);
      uint32_t data = psp_arg(1);
      uint32_t rb   = psp_arg(3);
@@ -6252,7 +6287,7 @@ index d5b7acc..39edaa2 100644
      if (rb) g_mpeg_rb = rb;
      if (mpeg) psp_write32(mpeg, data ? data : 0x08000000u);
      psp_ret(SCE_KERNEL_ERROR_OK);
-@@ -626,33 +1173,77 @@ static void hle_MpegMallocAvcEsBuf(void) { psp_ret(1u); }
+@@ -626,33 +1190,77 @@ static void hle_MpegMallocAvcEsBuf(void) { psp_ret(1u); }
  static void hle_MpegQueryAtracEsSize(void) {
      uint32_t es = psp_arg(1), out = psp_arg(2);
      if (es) psp_write32(es, 2048u);
@@ -6345,7 +6380,7 @@ index d5b7acc..39edaa2 100644
      psp_threadman_yield();
      psp_ret(avail);
  }
-@@ -660,7 +1251,7 @@ static void hle_MpegRingbufferPut(void) {
+@@ -660,7 +1268,7 @@ static void hle_MpegRingbufferPut(void) {
      uint32_t rb = psp_arg(0);
      int32_t packets = (int32_t)psp_arg(1);
      if (!rb || packets <= 0) { psp_ret(0); return; }
@@ -6354,7 +6389,7 @@ index d5b7acc..39edaa2 100644
      if ((uint32_t)packets > avail) packets = (int32_t)avail;
      if (packets <= 0) { psp_ret(0); return; }
      uint32_t data = psp_read32(rb + 20u);
-@@ -679,7 +1270,9 @@ static void hle_MpegRingbufferPut(void) {
+@@ -679,7 +1287,9 @@ static void hle_MpegRingbufferPut(void) {
          if ((uint32_t)ret > avail) ret = (int32_t)avail;
      }
      if (ret > 0) {
@@ -6365,7 +6400,7 @@ index d5b7acc..39edaa2 100644
      }
      psp_threadman_yield();
      psp_ret((uint32_t)ret);
-@@ -697,11 +1290,19 @@ void psp_misc_reset(void) {
+@@ -697,11 +1307,19 @@ void psp_misc_reset(void) {
      g_latch_samples = 0;
      ctrl_unlock();
      memset(g_audio, 0, sizeof g_audio);
@@ -6385,7 +6420,7 @@ index d5b7acc..39edaa2 100644
      memset(g_atrac, 0, sizeof g_atrac);
  }
  
-@@ -756,8 +1357,8 @@ void psp_misc_register(void) {
+@@ -756,8 +1374,8 @@ void psp_misc_register(void) {
      psp_hle_register(0x5EC81C55, "sceAudio", "sceAudioChReserve",            hle_ChReserve);
      psp_hle_register(0x6FC46853, "sceAudio", "sceAudioChRelease",            hle_ChRelease);
      psp_hle_register(0x136CAF51, "sceAudio", "sceAudioOutputBlocking",       hle_OutputBlocking);
@@ -6396,7 +6431,7 @@ index d5b7acc..39edaa2 100644
      psp_hle_register(0xB011922F, "sceAudio", "sceAudioGetChannelRestLength", hle_GetChannelRestLength);
      psp_hle_register(0xCB2E439E, "sceAudio", "sceAudioSetChannelDataLen",    hle_SetChannelDataLen);
      psp_hle_register(0x95FD0C2D, "sceAudio", "sceAudioChangeChannelConfig",  hle_ok);
-@@ -790,7 +1391,7 @@ void psp_misc_register(void) {
+@@ -790,7 +1408,7 @@ void psp_misc_register(void) {
      psp_hle_register(0x37295ED8, "sceMpeg", "sceMpegRingbufferConstruct",        hle_MpegRingbufferConstruct);
      psp_hle_register(0xB5F6DC87, "sceMpeg", "sceMpegRingbufferAvailableSize",    hle_MpegRingbufferAvailableSize);
      psp_hle_register(0xD8C5F121, "sceMpeg", "sceMpegCreate",                     hle_MpegCreate);
@@ -6405,7 +6440,7 @@ index d5b7acc..39edaa2 100644
      psp_hle_register(0x874624D6, "sceMpeg", "sceMpegFinish",                     hle_ok);
      psp_hle_register(0x13407F13, "sceMpeg", "sceMpegRingbufferDestruct",         hle_ok);
      psp_hle_register(0xB240A59E, "sceMpeg", "sceMpegRingbufferPut",              hle_MpegRingbufferPut);
-@@ -801,17 +1402,18 @@ void psp_misc_register(void) {
+@@ -801,17 +1419,18 @@ void psp_misc_register(void) {
      psp_hle_register(0xA780CF7E, "sceMpeg", "sceMpegMallocAvcEsBuf",             hle_MpegMallocAvcEsBuf);
      psp_hle_register(0xCEB870B1, "sceMpeg", "sceMpegFreeAvcEsBuf",               hle_ok);
      psp_hle_register(0xF8DCB679, "sceMpeg", "sceMpegQueryAtracEsSize",           hle_MpegQueryAtracEsSize);
@@ -7628,7 +7663,7 @@ index dd7d71d..ebf0f57 100644
      psp_hle_register(0xA0CF2FA4, "sceSasCore", "__sceSasSetKeyOff",         hle_SetKeyOff);
      psp_hle_register(0xA3589D81, "sceSasCore", "__sceSasCore",              hle_Core);
 diff --git c/src/hle/threadman.c w/src/hle/threadman.c
-index b11d74e..9279753 100644
+index b11d74e..26352ee 100644
 --- c/src/hle/threadman.c
 +++ w/src/hle/threadman.c
 @@ -146,6 +146,9 @@ typedef struct {
@@ -7971,8 +8006,8 @@ index b11d74e..9279753 100644
  
 +void psp_threadman_yield_if_higher_prio(void) {
 +#if PSPRECOMP_REAL_THREADS
-+    psp_thread *me = g_current;
-+    if (!me || g_tls_intr_depth > 0 ||
++    psp_thread *me = g_tls_me;
++    if (!me || me != g_current || g_tls_intr_depth > 0 ||
 +        __atomic_load_n(&g_min_wait_prio, __ATOMIC_RELAXED) >= me->priority)
 +        return;
 +    host_mutex_lock(&g_baton_m);

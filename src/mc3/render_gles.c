@@ -1426,7 +1426,11 @@ static void SDLCALL gles_audio_callback(void *userdata, Uint8 *stream, int len) 
     static int s_aud_prio_set = 0;
     if (!s_aud_prio_set) {
         s_aud_prio_set = 1;
-        setpriority(PRIO_PROCESS, 0, -10);
+        struct sched_param sp;
+        sp.sched_priority = 20;
+        if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0) {
+            setpriority(PRIO_PROCESS, 0, -15);
+        }
     }
 #endif
     int16_t *out = (int16_t *)stream;

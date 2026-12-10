@@ -95,7 +95,13 @@ layout(push_constant) uniform PC {
 layout(location = 0) out vec4 frag_color;
 
 void main() {
-    vec2 uv = (v_uvq.xy / v_uvq.z) * pc.fbo_uv.xy + pc.fbo_uv.zw;
+    vec2 raw_uv = v_uvq.xy / v_uvq.z;
+    int fbo_m = int(pc.tex_env_at.w + 0.5);
+    if (fbo_m != 0) {
+        raw_uv.x = ((fbo_m & 2) != 0) ? clamp(raw_uv.x, 0.004, 0.996) : fract(raw_uv.x);
+        raw_uv.y = ((fbo_m & 4) != 0) ? clamp(raw_uv.y, 0.004, 0.996) : fract(raw_uv.y);
+    }
+    vec2 uv = raw_uv * pc.fbo_uv.xy + pc.fbo_uv.zw;
     vec4 t = texture(u_tex, uv, -0.75);
     vec4 col;
     int fn = pc.flags.x;
@@ -209,7 +215,13 @@ bool alpha_pass(int a, int packed) {
 }
 
 void main() {
-    vec2 uv = (v_uvq.xy / v_uvq.z) * pc.fbo_uv.xy + pc.fbo_uv.zw;
+    vec2 raw_uv = v_uvq.xy / v_uvq.z;
+    int fbo_m = int(pc.tex_env_at.w + 0.5);
+    if (fbo_m != 0) {
+        raw_uv.x = ((fbo_m & 2) != 0) ? clamp(raw_uv.x, 0.004, 0.996) : fract(raw_uv.x);
+        raw_uv.y = ((fbo_m & 4) != 0) ? clamp(raw_uv.y, 0.004, 0.996) : fract(raw_uv.y);
+    }
+    vec2 uv = raw_uv * pc.fbo_uv.xy + pc.fbo_uv.zw;
     vec4 t = texture(u_tex, uv, -0.75);
     vec4 col;
     int fn = pc.flags.x;
@@ -343,6 +355,7 @@ void main() {
     if (ubo.modes.y == 2) {
         mat3 W = mat3(ubo.world_c0.xyz, ubo.world_c1.xyz, ubo.world_c2.xyz);
         vec3 wn = W * (a_nrm * ubo.scales_fog.y);
+        if (ubo.env_lu.w > 0.5) wn = -wn;
         float wl = length(wn);
         if (wl > 0.0) wn /= wl;
         uv = vec2(0.5 * (1.0 + dot(wn, ubo.env_lu.xyz)), 0.5 * (1.0 + dot(wn, ubo.env_lv.xyz)));
@@ -353,7 +366,10 @@ void main() {
         else if (ubo.modes.z == 2) { vec3 n = a_nrm * ubo.scales_fog.y; float nl = length(n); ti = (nl > 0.0) ? (n / nl) : n; }
         else ti = a_nrm * ubo.scales_fog.y;
         vec4 ti4 = vec4(ti, 1.0);
-        uv = vec2(dot(ubo.tmat[0], ti4), dot(ubo.tmat[1], ti4));
+        float tu = dot(ubo.tmat[0], ti4);
+        float tv = dot(ubo.tmat[1], ti4);
+        float tq = dot(ubo.tmat[2], ti4);
+        uv = (abs(tq) > 1e-6) ? vec2(tu / tq, tv / tq) : vec2(tu, tv);
     } else {
         uv = a_uv * ubo.uv_xform.xz + ubo.uv_xform.yw;
     }
@@ -412,10 +428,9 @@ void main() {
     vec3 world_t = vec3(ubo.world_c0.w, ubo.world_c1.w, ubo.world_c2.w);
     vec3 nrm = a_nrm * ubo.scales_fog.y;
     vec3 wn = W * nrm;
-    if (ubo.env_lu.w > 0.5 || ubo.modes.y == 2) {
-        float wl = length(wn);
-        if (wl > 0.0) wn /= wl;
-    }
+    if (ubo.env_lu.w > 0.5) wn = -wn;
+    float wl = length(wn);
+    if (wl > 0.0) wn /= wl;
     vec2 uv;
     if (ubo.modes.y == 2) {
         uv = vec2(0.5 * (1.0 + dot(wn, ubo.env_lu.xyz)), 0.5 * (1.0 + dot(wn, ubo.env_lv.xyz)));
@@ -426,7 +441,10 @@ void main() {
         else if (ubo.modes.z == 2) { float nl = length(nrm); ti = (nl > 0.0) ? (nrm / nl) : nrm; }
         else ti = nrm;
         vec4 ti4 = vec4(ti, 1.0);
-        uv = vec2(dot(ubo.tmat[0], ti4), dot(ubo.tmat[1], ti4));
+        float tu = dot(ubo.tmat[0], ti4);
+        float tv = dot(ubo.tmat[1], ti4);
+        float tq = dot(ubo.tmat[2], ti4);
+        uv = (abs(tq) > 1e-6) ? vec2(tu / tq, tv / tq) : vec2(tu, tv);
     } else {
         uv = a_uv * ubo.uv_xform.xz + ubo.uv_xform.yw;
     }
