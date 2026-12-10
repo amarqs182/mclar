@@ -1315,7 +1315,7 @@ index b8bd7f7..3b77eac 100644
      psp_ret((uint32_t)g_vblank_count);
  }
 diff --git c/src/hle/ge.c w/src/hle/ge.c
-index 09b9185..20e045b 100644
+index 09b9185..d0075aa 100644
 --- c/src/hle/ge.c
 +++ w/src/hle/ge.c
 @@ -24,6 +24,13 @@
@@ -1447,7 +1447,7 @@ index 09b9185..20e045b 100644
      uint64_t behind;                    /* vertices behind the eye */
  } g_xf;
  
-@@ -184,26 +239,99 @@ static void xf_reset(void) {
+@@ -184,26 +239,121 @@ static void xf_reset(void) {
      g_xf.world[0] = g_xf.world[4] = g_xf.world[8] = 1;
      g_xf.view[0] = g_xf.view[4] = g_xf.view[8] = 1;
      g_xf.proj[0] = g_xf.proj[5] = g_xf.proj[10] = g_xf.proj[15] = 1;
@@ -1469,6 +1469,9 @@ index 09b9185..20e045b 100644
 - * ponytail: no near-plane clipping, so a primitive with any vertex behind the
 - * eye is dropped whole; add clipping when 3D scenes lose triangles. */
 -static int transform(const float p[3], float *sx, float *sy, float *sz) {
++volatile int g_mc3_lighting_en __attribute__((weak)) = 1;
++volatile int g_mc3_aabb_cull_en __attribute__((weak)) = 1;
++
 +static float g_ge_aspect = 480.0f / 272.0f;
 +
 +void psp_ge_set_aspect(float aspect) {
@@ -1510,6 +1513,24 @@ index 09b9185..20e045b 100644
 +    g_xf.wv_z[1] = wv[5];
 +    g_xf.wv_z[2] = wv[8];
 +    g_xf.wv_z[3] = wv[11];
++#if defined(__ARM_NEON)
++    {
++        float32x4_t p0 = vld1q_f32(&P[0]);
++        float32x4_t p1 = vsetq_lane_f32(p5, vld1q_f32(&P[4]), 1);
++        float32x4_t p2 = vld1q_f32(&P[8]);
++        float32x4_t p3 = vld1q_f32(&P[12]);
++        for (int c = 0; c < 3; c++) {
++            float32x4_t r = vmulq_n_f32(p0, wv[c * 3]);
++            r = vfmaq_n_f32(r, p1, wv[c * 3 + 1]);
++            r = vfmaq_n_f32(r, p2, wv[c * 3 + 2]);
++            vst1q_f32(&g_xf.mvp[c * 4], r);
++        }
++        float32x4_t r3 = vfmaq_n_f32(p3, p0, wv[9]);
++        r3 = vfmaq_n_f32(r3, p1, wv[10]);
++        r3 = vfmaq_n_f32(r3, p2, wv[11]);
++        vst1q_f32(&g_xf.mvp[12], r3);
++    }
++#else
 +    for (int c = 0; c < 3; c++) {
 +        for (int r = 0; r < 4; r++) {
 +            const float pr4 = (r == 1) ? p5 : P[4 + r];
@@ -1520,6 +1541,7 @@ index 09b9185..20e045b 100644
 +        const float pr4 = (r == 1) ? p5 : P[4 + r];
 +        g_xf.mvp[12 + r] = P[r] * wv[9] + pr4 * wv[10] + P[8 + r] * wv[11] + P[12 + r];
 +    }
++#endif
 +    g_xf.inv_z = (g_xf.proj[10] * g_xf.proj[11] < 0.0f);
 +    g_xf.mvp_dirty = 0;
 +    g_xf.ndc_dirty = 1;
@@ -1563,7 +1585,7 @@ index 09b9185..20e045b 100644
  }
  
  /* ---- lighting ------------------------------------------------------------ */
-@@ -218,71 +346,453 @@ static float norm3(float v[3]) {
+@@ -218,71 +368,453 @@ static float norm3(float v[3]) {
      return l;
  }
  
@@ -2070,7 +2092,7 @@ index 09b9185..20e045b 100644
  }
  
  /* Light and material commands, which come in blocks of three or four. */
-@@ -309,6 +819,7 @@ static int light_cmd(uint32_t cmd, uint32_t arg) {
+@@ -309,6 +841,7 @@ static int light_cmd(uint32_t cmd, uint32_t arg) {
      case GE_SPOW:  g_lt.spow = f24(arg); return 1;
      case GE_ALC:   g_lt.ambient = (g_lt.ambient & 0xFF000000u) | arg; return 1;
      case GE_ALA:   g_lt.ambient = (g_lt.ambient & 0x00FFFFFFu) | ((arg & 0xFF) << 24); return 1;
@@ -2078,7 +2100,7 @@ index 09b9185..20e045b 100644
      default:       return 0;
      }
  }
-@@ -322,11 +833,24 @@ static struct {
+@@ -322,11 +855,24 @@ static struct {
      uint64_t unknown;
      uint64_t lists;
      uint64_t finishes;
@@ -2103,7 +2125,7 @@ index 09b9185..20e045b 100644
      memset(g_queue, 0, sizeof g_queue);
      memset(&g_ge, 0, sizeof g_ge);
      memset(&g_ds, 0, sizeof g_ds);
-@@ -336,8 +860,10 @@ void psp_ge_reset(void) {
+@@ -336,8 +882,10 @@ void psp_ge_reset(void) {
      g_material = 0xFFFFFFFFu;
      g_ds.clut = g_clut;
      g_ds.clut_mask = 0xFF;
@@ -2114,7 +2136,7 @@ index 09b9185..20e045b 100644
      g_ds.tex_w = g_ds.tex_h = 1;
      g_ds.tex_alpha = 1;
      g_ds.sc_x1 = 479;
-@@ -353,11 +879,22 @@ void psp_ge_reset(void) {
+@@ -353,11 +901,22 @@ void psp_ge_reset(void) {
  
  void psp_ge_init(void) { psp_ge_reset(); }
  
@@ -2139,7 +2161,7 @@ index 09b9185..20e045b 100644
      fprintf(out, "    framebuffer 0x%08X stride %u, vertex type 0x%06X\n",
              g_ge.fbp, g_ge.fbw, g_ge.vtype);
      fprintf(out, "    vertices submitted: %llu\n", (unsigned long long)g_ge.vertices);
-@@ -374,7 +911,7 @@ void psp_ge_dump_stats(FILE *out) {
+@@ -374,7 +933,7 @@ void psp_ge_dump_stats(FILE *out) {
      }
      fprintf(out, "    pixels written: %llu\n", (unsigned long long)psp_render_pixels());
      if (g_xf.behind)
@@ -2148,7 +2170,7 @@ index 09b9185..20e045b 100644
                  (unsigned long long)g_xf.behind);
      if (psp_render_unsupported_texels())
          fprintf(out, "    %llu texels in an undecoded format (DXT), drawn magenta\n",
-@@ -382,10 +919,45 @@ void psp_ge_dump_stats(FILE *out) {
+@@ -382,10 +941,45 @@ void psp_ge_dump_stats(FILE *out) {
      if (g_unsupported)
          fprintf(out, "    %llu vertices in an unsupported format (skinned, or no position)\n",
                  (unsigned long long)g_unsupported);
@@ -2194,7 +2216,7 @@ index 09b9185..20e045b 100644
  
  /* ---- rasterizer ----------------------------------------------------------
   *
-@@ -415,6 +987,8 @@ uint64_t psp_ge_vertex_count(void)  { return g_ge.vertices; }
+@@ -415,6 +1009,8 @@ uint64_t psp_ge_vertex_count(void)  { return g_ge.vertices; }
  #define VT_POS(v)     (((v) >> 7) & 3)
  #define VT_WEIGHT(v)  (((v) >> 9) & 3)
  #define VT_INDEX(v)   (((v) >> 11) & 3)
@@ -2203,7 +2225,7 @@ index 09b9185..20e045b 100644
  #define VT_THROUGH(v) (((v) >> 23) & 1)
  
  
-@@ -424,20 +998,23 @@ uint64_t psp_ge_pixels(void) { return psp_render_pixels(); }
+@@ -424,20 +1020,23 @@ uint64_t psp_ge_pixels(void) { return psp_render_pixels(); }
   * a fixed order (weights, texture, colour, normal, position) and each is
   * aligned to its own size, which is what makes the stride awkward enough to be
   * worth computing rather than assuming. */
@@ -2230,7 +2252,7 @@ index 09b9185..20e045b 100644
      int ts = tex_sz[VT_TEX(vtype)];
      if (ts) { off = (off + ts - 1) & ~(ts - 1); *tex_off = off; off += t; if (ts > align) align = ts; }
      else *tex_off = -1;
-@@ -452,49 +1029,127 @@ static int vertex_layout(uint32_t vtype, int *tex_off, int *col_off, int *nrm_of
+@@ -452,49 +1051,127 @@ static int vertex_layout(uint32_t vtype, int *tex_off, int *col_off, int *nrm_of
      off = (off + ps - 1) & ~(ps - 1); *pos_off = off; off += p;
      if (ps > align) align = ps;
  
@@ -2379,7 +2401,7 @@ index 09b9185..20e045b 100644
          if (!through) {     /* normalised, scaled, then in texels */
              out->u = (out->u * g_xf.uscale + g_xf.uoff) * (float)g_ds.tex_w;
              out->v = (out->v * g_xf.vscale + g_xf.voff) * (float)g_ds.tex_h;
-@@ -502,29 +1157,1640 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
+@@ -502,29 +1179,1640 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
      }
  
      if (!VT_POS(vtype)) return 0;
@@ -3903,7 +3925,7 @@ index 09b9185..20e045b 100644
 +                           int pfmt, int pos_off) {
 +    static int s_aabb_en = -1;
 +    if (s_aabb_en < 0) s_aabb_en = (getenv("MC3_NO_AABB") == NULL);
-+    if (!s_aabb_en) return 0;
++    if (!s_aabb_en || !g_mc3_aabb_cull_en) return 0;
 +    typedef struct {
 +        const uint8_t *vbase;
 +        uint32_t count, sig0, sig1, sig2;
@@ -4030,7 +4052,7 @@ index 09b9185..20e045b 100644
  /* PSPRECOMP_TRACE_GE=<frame> logs every primitive drawn during that vblank:
   * what it is, its vertex format, and the texture state it is drawn with. */
  static int trace_frame(void) {
-@@ -533,7 +2799,62 @@ static int trace_frame(void) {
+@@ -533,7 +2821,62 @@ static int trace_frame(void) {
      return f >= 0 && (long)psp_display_vblanks() == f;
  }
  
@@ -4093,7 +4115,7 @@ index 09b9185..20e045b 100644
      if (trace_frame())
          fprintf(stderr, "GE prim %u x%u vtype %06X vaddr %08X tex %d fmt %d %dx%d bw %d at %08X sw %d func %d clut fmt %d blend %d atest %d clear %d z %d/%d/%d\n",
                  type, count, g_ge.vtype, g_ge.vaddr, g_ds.tex_enable, g_ds.tex_fmt, g_ds.tex_w, g_ds.tex_h,
-@@ -541,9 +2862,23 @@ static void draw_prim(uint32_t type, uint32_t count) {
+@@ -541,9 +2884,23 @@ static void draw_prim(uint32_t type, uint32_t count) {
                  g_ds.atest, g_ds.clear, g_ds.ztest, g_ds.zfunc, g_ds.zwrite);
      if (!g_ge.vaddr) { g_unsupported += count; return; }
  
@@ -4119,7 +4141,7 @@ index 09b9185..20e045b 100644
  
      /* Indexed: the vertices are vaddr[index[i]], with 8- or 16-bit indices.
       * Format decoding stays here rather than in each backend: the stride
-@@ -553,15 +2888,318 @@ static void draw_prim(uint32_t type, uint32_t count) {
+@@ -553,15 +2910,319 @@ static void draw_prim(uint32_t type, uint32_t count) {
      const int isz = ISZ[VT_INDEX(g_ge.vtype)];
      if (isz && !g_ge.iaddr) { g_unsupported += count; return; }
  
@@ -4221,7 +4243,7 @@ index 09b9185..20e045b 100644
 +                }
 +                g_xf_out.material = g_material;
 +
-+                g_xf_out.lt_enable = g_lt.enable;
++                g_xf_out.lt_enable = g_mc3_lighting_en ? g_lt.enable : 0;
 +                if (g_lt.enable && g_xf.lt_dirty) {
 +                    g_xf_out.cmat = g_lt.cmat;
 +                    g_xf_out.rnorm = g_lt.rnorm;
@@ -4292,8 +4314,9 @@ index 09b9185..20e045b 100644
 +    int used_fast = 0;
 +    int any_behind = 0;
 +    int have_behind_flag = 0;
-+    const int fast_unlit_3d = (!VT_THROUGH(g_ge.vtype) && !g_lt.enable && g_xf.tex_map_mode == 0 && VT_POS(g_ge.vtype));
-+    const int fast_lit_3d   = (!VT_THROUGH(g_ge.vtype) &&  g_lt.enable && g_xf.tex_map_mode == 0 && VT_POS(g_ge.vtype));
++    const int eff_lt_en = g_mc3_lighting_en ? g_lt.enable : 0;
++    const int fast_unlit_3d = (!VT_THROUGH(g_ge.vtype) && !eff_lt_en && g_xf.tex_map_mode == 0 && VT_POS(g_ge.vtype));
++    const int fast_lit_3d   = (!VT_THROUGH(g_ge.vtype) &&  eff_lt_en && g_xf.tex_map_mode == 0 && VT_POS(g_ge.vtype));
 +    const int fast_env_3d   = (!VT_THROUGH(g_ge.vtype) && g_xf.tex_map_mode == 2 && VT_POS(g_ge.vtype));
 +    if (VT_MORPH(g_ge.vtype) == 1 && wt_off < 0 && count > 0 && count <= 65536u) {
 +        if (isz == 0) {
@@ -4446,7 +4469,7 @@ index 09b9185..20e045b 100644
      }
      /* The GE leaves its read pointer after what a primitive consumed, so the
       * next PRIM continues from there without a new VADDR (or IADDR). */
-@@ -575,7 +3213,154 @@ static void draw_prim(uint32_t type, uint32_t count) {
+@@ -575,7 +3236,154 @@ static void draw_prim(uint32_t type, uint32_t count) {
              fprintf(stderr, "  v%u (%d,%d,%.0f) rgba %08X uv %.1f %.1f texel %08X\n", k, v[k].x, v[k].y,
                      (double)v[k].z, v[k].rgba, v[k].u, v[k].v, psp_tex_fetch(&g_ds, (int)v[k].u, (int)v[k].v));
      }
@@ -4602,7 +4625,7 @@ index 09b9185..20e045b 100644
  }
  
  /* The framebuffer is always in eDRAM. Games send FBP relative to it, so a high
-@@ -588,28 +3373,60 @@ static uint32_t fb_vram(void) { return PSP_VRAM_BASE | (g_ge.fbp & (PSP_VRAM_SIZ
+@@ -588,28 +3396,60 @@ static uint32_t fb_vram(void) { return PSP_VRAM_BASE | (g_ge.fbp & (PSP_VRAM_SIZ
   * The budget is not paranoia: a list whose JUMP forms a cycle is a normal
   * intermediate state while the CPU is still writing, and without a bound a
   * malformed or partially-written list hangs the host with no diagnostic. */
@@ -4668,7 +4691,7 @@ index 09b9185..20e045b 100644
              uint32_t type  = (arg >> 16) & 7;
              uint32_t count = arg & 0xFFFF;
              g_ge.prims[type]++;
-@@ -624,25 +3441,76 @@ static void run_list(ge_queue *q) {
+@@ -624,25 +3464,76 @@ static void run_list(ge_queue *q) {
              g_ge.prims[3]++;
              break;
  
@@ -4754,7 +4777,7 @@ index 09b9185..20e045b 100644
              if (cmd == GE_FINISH) {
                  g_ge.finishes++;
                  if (psp_render_current() && psp_render_current()->present)
-@@ -661,8 +3529,8 @@ static void run_list(ge_queue *q) {
+@@ -661,8 +3552,8 @@ static void run_list(ge_queue *q) {
              break;
  
          case GE_BASE:        q->base = (arg & 0xFF0000) << 8; break;
@@ -4765,7 +4788,7 @@ index 09b9185..20e045b 100644
  
          case GE_VTYPE: g_ge.vtype = arg; break;
          case GE_FBP:
-@@ -681,23 +3549,36 @@ static void run_list(ge_queue *q) {
+@@ -681,23 +3572,36 @@ static void run_list(ge_queue *q) {
              break;
  
          case GE_WMS:   g_xf.wi = (int)(arg & 0xF); break;
@@ -4811,7 +4834,7 @@ index 09b9185..20e045b 100644
          case GE_ABE:   g_ds.blend = arg & 1; break;
          case GE_ATE:   g_ds.atest = arg & 1; break;
          case GE_SHADE: g_ds.gouraud = arg & 1; break;
-@@ -715,8 +3596,8 @@ static void run_list(ge_queue *q) {
+@@ -715,8 +3619,8 @@ static void run_list(ge_queue *q) {
          case GE_ZTE:    g_ds.ztest = arg & 1; break;
          case GE_ZTST:   g_ds.zfunc = (int)(arg & 7); break;
          case GE_ZMSK:   g_ds.zwrite = !(arg & 1); break;
@@ -4822,7 +4845,7 @@ index 09b9185..20e045b 100644
          case GE_ZBP:
          case GE_ZBW:
              if (cmd == GE_ZBP) g_zbp = arg; else g_zbw = arg;
-@@ -740,6 +3621,14 @@ static void run_list(ge_queue *q) {
+@@ -740,6 +3644,14 @@ static void run_list(ge_queue *q) {
              break;
          case GE_TMODE: g_ds.tex_swizzle = arg & 1; break;
          case GE_TPSM:  g_ds.tex_fmt = (int)(arg & 0xF); break;
@@ -4837,7 +4860,7 @@ index 09b9185..20e045b 100644
          case GE_TWRAP:
              g_ds.tex_clamp_u = arg & 1;
              g_ds.tex_clamp_v = (arg >> 8) & 1;
-@@ -750,6 +3639,9 @@ static void run_list(ge_queue *q) {
+@@ -750,6 +3662,9 @@ static void run_list(ge_queue *q) {
              g_ds.tex_double = (arg >> 16) & 1;
              break;
          case GE_TEC:   g_ds.tex_env = arg; break;
@@ -4847,7 +4870,7 @@ index 09b9185..20e045b 100644
  
          /* The CLUT is copied into the GE when CLOAD runs, so a game may
           * rewrite the memory afterwards. CBPH carries bits 24-27. */
-@@ -758,7 +3650,13 @@ static void run_list(ge_queue *q) {
+@@ -758,7 +3673,13 @@ static void run_list(ge_queue *q) {
          case GE_CLOAD: {
              uint32_t n = (arg & 0x3F) * 32u;
              if (n > sizeof g_clut) n = sizeof g_clut;
@@ -4862,7 +4885,7 @@ index 09b9185..20e045b 100644
              break;
          }
          case GE_CMODE:
-@@ -782,6 +3680,16 @@ static void run_list(ge_queue *q) {
+@@ -782,6 +3703,16 @@ static void run_list(ge_queue *q) {
              g_ds.atest_ref = (int)((arg >> 8) & 0xFF);
              g_ds.atest_mask = (int)((arg >> 16) & 0xFF);
              break;
@@ -4879,7 +4902,7 @@ index 09b9185..20e045b 100644
          case GE_ALPHA:
              g_ds.blend_src = (int)(arg & 0xF);
              g_ds.blend_dst = (int)((arg >> 4) & 0xF);
-@@ -789,12 +3697,16 @@ static void run_list(ge_queue *q) {
+@@ -789,12 +3720,16 @@ static void run_list(ge_queue *q) {
              break;
          case GE_SFIX:  g_ds.blend_sfix = arg; break;
          case GE_DFIX:  g_ds.blend_dfix = arg; break;
@@ -4899,7 +4922,7 @@ index 09b9185..20e045b 100644
              /* A real state command we do not decode individually. Counted --
               * and, for the first few, named. "240 commands not individually
               * decoded" hides whether the game is configuring a draw or just
-@@ -806,6 +3718,8 @@ static void run_list(ge_queue *q) {
+@@ -806,6 +3741,8 @@ static void run_list(ge_queue *q) {
              break;
          }
      }
@@ -4908,7 +4931,7 @@ index 09b9185..20e045b 100644
  }
  
  /* ---- the calls ----------------------------------------------------------- */
-@@ -816,11 +3730,252 @@ static ge_queue *find_queue(uint32_t id) {
+@@ -816,11 +3753,252 @@ static ge_queue *find_queue(uint32_t id) {
      return NULL;
  }
  
@@ -5164,7 +5187,7 @@ index 09b9185..20e045b 100644
  
      memset(q, 0, sizeof *q);
      q->id    = g_next_id++;
-@@ -829,10 +3984,20 @@ static void enqueue(int head) {
+@@ -829,10 +4007,20 @@ static void enqueue(int head) {
      q->used  = 1;
      (void)head;
  
@@ -5189,7 +5212,7 @@ index 09b9185..20e045b 100644
      run_list(q);
      psp_ret(q->id);
  }
-@@ -841,6 +4006,8 @@ static void hle_ListEnQueue(void)     { enqueue(0); }
+@@ -841,6 +4029,8 @@ static void hle_ListEnQueue(void)     { enqueue(0); }
  static void hle_ListEnQueueHead(void) { enqueue(1); }
  
  static void hle_ListUpdateStallAddr(void) {
@@ -5198,7 +5221,7 @@ index 09b9185..20e045b 100644
      uint32_t id = psp_arg(0);
      ge_queue *q = find_queue(id);
      if (!q) {
-@@ -851,16 +4018,32 @@ static void hle_ListUpdateStallAddr(void) {
+@@ -851,16 +4041,32 @@ static void hle_ListUpdateStallAddr(void) {
          return;
      }
      q->stall = psp_arg(1) & ~3u;

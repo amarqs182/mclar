@@ -79,6 +79,7 @@ void mc3_telemetry_on_audio_cb(double cb_gap_ms, int active_chs,
                                uint32_t underrun_need);
 
 void mc3_telemetry_get_snapshot(mc3_tel_snapshot *out);
+void mc3_telemetry_set_log_enabled(int en);
 void mc3_telemetry_shutdown(void);
 
 #endif /* MC3_TELEMETRY_H */

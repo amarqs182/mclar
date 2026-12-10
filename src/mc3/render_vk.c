@@ -12,9 +12,13 @@
 #include "render_vk.h"
 #include "vk_shaders.h"
 #include "mc3_telemetry.h"
+#include "mc3_dev_menu.h"
 
 #include "psprecomp/hle.h"
 #include "psprecomp/mem.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -338,9 +342,101 @@ static VkImage          g_swap_imgs[VK_MAX_SWAP_IMAGES];
 static VkImageView      g_swap_views[VK_MAX_SWAP_IMAGES];
 static VkImageLayout    g_swap_layouts[VK_MAX_SWAP_IMAGES];
 
-/* Samplers: [clamp_u][clamp_v] + linear clamp for FBOs */
+/* Samplers: [clamp_u][clamp_v] + 3 anisotropy tiers (1x/2x/4x) + linear clamp for FBOs */
 static VkSampler        g_samplers[2][2];
+static VkSampler        g_samplers_aniso[3][2][2];
+static volatile int     g_aniso_dirty = 0;
 static VkSampler        g_fbo_sampler = VK_NULL_HANDLE;
+
+/* Live FN dev/graphics/audio/log submenu state & cross-module config hooks */
+mc3_dev_cfg             g_mc3_cfg;
+volatile int            g_mc3_audio_mute   = 0;
+volatile int            g_mc3_lighting_en  = 1;
+volatile int            g_mc3_aabb_cull_en = 1;
+static int              g_mc3_menu_open    = 0;
+static int              g_mc3_menu_tab     = 0; /* 0=GRAFICOS, 1=AUDIO, 2=LOG/HUD, 3=DEV/ADV */
+static int              g_mc3_menu_cur     = 0;
+static uint32_t         g_mc3_menu_toast_frames = 0;
+static char             g_mc3_menu_toast[64] = {0};
+
+/* Bare-metal AArch64 inline-assembly vertex unpacker for MC3's hottest raw format
+ * (pfmt=2 int16x3 pos, tfmt=2 uint16x2 uv, cfmt=0 material color, unlit).
+ * Zero stack spills on in-order Cortex-A35: 100% register-to-register NEON + prfm. */
+#if defined(__aarch64__)
+static inline void vk_unpack_raw_p2t2c0_neon_asm(
+    vk_raw_vert *dst, const uint8_t *src, uint32_t nverts,
+    uint32_t stride, int po, int to, uint32_t mat_rgba)
+{
+    const uint8_t *sp_pos = src + po;
+    const uint8_t *sp_tex = src + to;
+    uint32_t nrm_z = 0x007F0000u; /* nx=0, ny=0, nz=127, pad=0 */
+    uint64_t str64 = (uint64_t)stride;
+    uint64_t cnt = (uint64_t)nverts;
+    __asm__ volatile(
+        "1:\n\t"
+        "prfm  pldl1keep, [%[sp], #128]\n\t"
+        "ldr   s0, [%[sp]]\n\t"              /* int16 x, y */
+        "ldrsh w8, [%[sp], #4]\n\t"          /* int16 z */
+        "ldr   s1, [%[st]]\n\t"              /* uint16 u, v */
+        "sxtl  v0.4s, v0.4h\n\t"             /* int32 x, y */
+        "scvtf v0.4s, v0.4s\n\t"             /* float x, y */
+        "scvtf s2, w8\n\t"                   /* float z */
+        "uxtl  v1.4s, v1.4h\n\t"             /* uint32 u, v */
+        "ucvtf v1.4s, v1.4s\n\t"             /* float u, v */
+        "str   d0, [%[dst], #0]\n\t"         /* dst->x, y */
+        "str   s2, [%[dst], #8]\n\t"         /* dst->z */
+        "str   %w[rgba], [%[dst], #12]\n\t"  /* dst->rgba */
+        "str   d1, [%[dst], #16]\n\t"        /* dst->u, v */
+        "str   %w[nrm], [%[dst], #24]\n\t"   /* dst->nx,ny,nz,pad */
+        "add   %[sp], %[sp], %[str]\n\t"
+        "add   %[st], %[st], %[str]\n\t"
+        "add   %[dst], %[dst], #28\n\t"
+        "subs  %[cnt], %[cnt], #1\n\t"
+        "b.ne  1b\n\t"
+        : [dst] "+r"(dst), [sp] "+r"(sp_pos), [st] "+r"(sp_tex), [cnt] "+r"(cnt)
+        : [str] "r"(str64), [rgba] "r"(mat_rgba), [nrm] "r"(nrm_z)
+        : "w8", "v0", "v1", "v2", "cc", "memory");
+}
+
+static inline void vk_unpack_raw_p2t2c0n1_neon_asm(
+    vk_raw_vert *dst, const uint8_t *src, uint32_t nverts,
+    uint32_t stride, int po, int to, int no, uint32_t mat_rgba)
+{
+    const uint8_t *sp_pos = src + po;
+    const uint8_t *sp_tex = src + to;
+    const uint8_t *sp_nrm = src + no;
+    uint64_t str64 = (uint64_t)stride;
+    uint64_t cnt = (uint64_t)nverts;
+    __asm__ volatile(
+        "1:\n\t"
+        "prfm  pldl1keep, [%[sp], #128]\n\t"
+        "ldr   s0, [%[sp]]\n\t"
+        "ldrsh w8, [%[sp], #4]\n\t"
+        "ldr   s1, [%[st]]\n\t"
+        "ldrh  w9, [%[sn]]\n\t"
+        "ldrb  w10, [%[sn], #2]\n\t"
+        "sxtl  v0.4s, v0.4h\n\t"
+        "scvtf v0.4s, v0.4s\n\t"
+        "scvtf s2, w8\n\t"
+        "uxtl  v1.4s, v1.4h\n\t"
+        "ucvtf v1.4s, v1.4s\n\t"
+        "orr   w9, w9, w10, lsl #16\n\t"
+        "str   d0, [%[dst], #0]\n\t"
+        "str   s2, [%[dst], #8]\n\t"
+        "str   %w[rgba], [%[dst], #12]\n\t"
+        "str   d1, [%[dst], #16]\n\t"
+        "str   w9, [%[dst], #24]\n\t"
+        "add   %[sp], %[sp], %[str]\n\t"
+        "add   %[st], %[st], %[str]\n\t"
+        "add   %[sn], %[sn], %[str]\n\t"
+        "add   %[dst], %[dst], #28\n\t"
+        "subs  %[cnt], %[cnt], #1\n\t"
+        "b.ne  1b\n\t"
+        : [dst] "+r"(dst), [sp] "+r"(sp_pos), [st] "+r"(sp_tex), [sn] "+r"(sp_nrm), [cnt] "+r"(cnt)
+        : [str] "r"(str64), [rgba] "r"(mat_rgba)
+        : "w8", "w9", "w10", "v0", "v1", "v2", "cc", "memory");
+}
+#endif
 
 /* Descriptor layouts & pools */
 static VkDescriptorSetLayout g_dsl_tex1 = VK_NULL_HANDLE;
@@ -1328,7 +1424,7 @@ typedef struct {
     float u, v;
 } vk_hud_vert; /* 32 bytes */
 
-#define VK_MAX_HUD_VERTS 8192
+#define VK_MAX_HUD_VERTS 16384
 
 static VkPipeline vk_create_hud_pipeline(VkFormat color_fmt) {
     VkPipelineShaderStageCreateInfo stages[2];
@@ -1436,8 +1532,205 @@ static void vk_hud_push_text(vk_hud_vert *buf, int *cnt, float x, float y, float
     }
 }
 
+static volatile sig_atomic_t g_vk_sigusr1_dump = 0;
+#ifdef PSP_RENDER_HAS_DRAW_RAW
+static void vk_draw_raw(int prim, const void *vdata, const void *idata,
+                        uint32_t count, int stride, uint32_t vtype, int isz,
+                        const psp_xform_state *xf, const psp_draw_state *st);
+#endif
+
+static int vk_menu_tab_count(int tab) {
+    switch (tab) {
+    case 0: return 12; /* GRAFICOS */
+    case 1: return 1;  /* AUDIO */
+    case 2: return 4;  /* LOG/HUD */
+    case 3: return 5;  /* DEV/ADV */
+    default: return 1;
+    }
+}
+
+static void vk_menu_apply_item(int tab, int cur, int dir) {
+    /* dir: +1 (right/A) or -1 (left) */
+    if (tab == 0) {
+        switch (cur) {
+        case 0:
+            g_mc3_cfg.gpu_tl = !g_mc3_cfg.gpu_tl;
+#ifdef PSP_RENDER_HAS_DRAW_RAW
+            psp_render_vulkan.draw_raw = g_mc3_cfg.gpu_tl ? vk_draw_raw : NULL;
+#endif
+            break;
+        case 1:
+            g_mc3_cfg.aniso_idx = (g_mc3_cfg.aniso_idx + (dir > 0 ? 1 : 2)) % 3;
+            g_aniso_dirty = 1;
+            break;
+        case 2:  g_mc3_cfg.tex_en = !g_mc3_cfg.tex_en; break;
+        case 3:  g_mc3_cfg.lighting_en = !g_mc3_cfg.lighting_en; g_mc3_lighting_en = g_mc3_cfg.lighting_en; break;
+        case 4:  g_mc3_cfg.shadows_en = !g_mc3_cfg.shadows_en; break;
+        case 5:  g_mc3_cfg.fog_en = !g_mc3_cfg.fog_en; break;
+        case 6:  g_mc3_cfg.bloom_mode = (g_mc3_cfg.bloom_mode + (dir > 0 ? 1 : 2)) % 3; break;
+        case 7:  g_mc3_cfg.refl_mode = (g_mc3_cfg.refl_mode + (dir > 0 ? 1 : 2)) % 3; break;
+        case 8:  g_mc3_cfg.pp_en = !g_mc3_cfg.pp_en; break;
+        case 9:  g_mc3_cfg.atest_en = !g_mc3_cfg.atest_en; break;
+        case 10: g_mc3_cfg.blend_en = !g_mc3_cfg.blend_en; break;
+        case 11: g_mc3_cfg.cull_en = !g_mc3_cfg.cull_en; break;
+        }
+    } else if (tab == 1) {
+        if (cur == 0) {
+            g_mc3_cfg.audio_mute = !g_mc3_cfg.audio_mute;
+            g_mc3_audio_mute = g_mc3_cfg.audio_mute;
+        }
+    } else if (tab == 2) {
+        switch (cur) {
+        case 0: g_vk_hud_enabled = !g_vk_hud_enabled; break;
+        case 1:
+            g_mc3_cfg.telemetry_log = !g_mc3_cfg.telemetry_log;
+            mc3_telemetry_set_log_enabled(g_mc3_cfg.telemetry_log);
+            break;
+        case 2: g_gpu_prof_en = !g_gpu_prof_en; break;
+        case 3:
+            g_vk_sigusr1_dump = 1;
+            snprintf(g_mc3_menu_toast, sizeof(g_mc3_menu_toast), "Frame dump salvo em /tmp/mc3_frame_dump.txt");
+            g_mc3_menu_toast_frames = 120;
+            break;
+        }
+    } else if (tab == 3) {
+        switch (cur) {
+        case 0: g_mc3_cfg.aabb_cull_en = !g_mc3_cfg.aabb_cull_en; g_mc3_aabb_cull_en = g_mc3_cfg.aabb_cull_en; break;
+        case 1: g_mc3_cfg.draw_merge_en = !g_mc3_cfg.draw_merge_en; break;
+        case 2: g_mc3_cfg.skip_early_154 = !g_mc3_cfg.skip_early_154; break;
+        case 3:
+            mc3_dev_cfg_defaults(&g_mc3_cfg);
+            g_mc3_audio_mute   = g_mc3_cfg.audio_mute;
+            g_mc3_lighting_en  = g_mc3_cfg.lighting_en;
+            g_mc3_aabb_cull_en = g_mc3_cfg.aabb_cull_en;
+            g_aniso_dirty      = 1;
+            mc3_telemetry_set_log_enabled(g_mc3_cfg.telemetry_log);
+#ifdef PSP_RENDER_HAS_DRAW_RAW
+            psp_render_vulkan.draw_raw = g_mc3_cfg.gpu_tl ? vk_draw_raw : NULL;
+#endif
+            snprintf(g_mc3_menu_toast, sizeof(g_mc3_menu_toast), "Padroes restaurados!");
+            g_mc3_menu_toast_frames = 90;
+            break;
+        case 4:
+            g_mc3_menu_open = 0;
+            break;
+        }
+    }
+}
+
+static void vk_render_menu_overlay(vk_hud_vert *verts, int *vcnt, const mc3_tel_snapshot *snap) {
+    float sw = (float)g_swap_extent.width, sh = (float)g_swap_extent.height;
+    float sc = (sh >= 720u) ? 2.0f : 1.0f;
+    float mw = 460.0f * sc;
+    float mh = 276.0f * sc;
+    float mx = (sw - mw) * 0.5f;
+    float my = (sh - mh) * 0.5f + 22.0f * sc;
+    if (my + mh > sh - 6.0f * sc) my = sh - mh - 6.0f * sc;
+
+    /* Panel background + border */
+    vk_hud_push_rect(verts, vcnt, mx - 2.0f * sc, my - 2.0f * sc, mw + 4.0f * sc, mh + 4.0f * sc,
+                     0.20f, 0.70f, 0.95f, 0.90f);
+    vk_hud_push_rect(verts, vcnt, mx, my, mw, mh, 0.04f, 0.06f, 0.10f, 0.90f);
+
+    /* Title bar */
+    vk_hud_push_rect(verts, vcnt, mx, my, mw, 18.0f * sc, 0.08f, 0.24f, 0.38f, 0.95f);
+    vk_hud_push_text(verts, vcnt, mx + 8.0f * sc, my + 5.0f * sc, sc, 0.95f, 0.98f, 1.0f, 1.0f,
+                     "MCLAR DEV MENU   [L1/R1:ABA  A/LR:MUDAR  FN/B:SAIR]");
+
+    /* 4 Tabs */
+    static const char *TABS[4] = { "GRAFICOS", "AUDIO", "LOG/HUD", "DEV/ADV" };
+    float tab_w = (mw - 16.0f * sc) / 4.0f;
+    float tab_y = my + 22.0f * sc;
+    for (int t = 0; t < 4; t++) {
+        float tx = mx + 8.0f * sc + (float)t * tab_w;
+        int act = (t == g_mc3_menu_tab);
+        vk_hud_push_rect(verts, vcnt, tx + 2.0f * sc, tab_y, tab_w - 4.0f * sc, 15.0f * sc,
+                         act ? 0.18f : 0.08f, act ? 0.55f : 0.12f, act ? 0.78f : 0.18f, 0.95f);
+        vk_hud_push_text(verts, vcnt, tx + 14.0f * sc, tab_y + 4.0f * sc, sc,
+                         act ? 1.0f : 0.65f, act ? 1.0f : 0.72f, act ? 1.0f : 0.80f, 1.0f, TABS[t]);
+    }
+
+    /* Menu rows */
+    int n_items = vk_menu_tab_count(g_mc3_menu_tab);
+    if (g_mc3_menu_cur >= n_items) g_mc3_menu_cur = n_items - 1;
+    if (g_mc3_menu_cur < 0) g_mc3_menu_cur = 0;
+
+    static const char *ANISO_LBL[3] = { "1x (OFF)", "2x", "4x" };
+    static const char *BLOOM_LBL[3] = { "OFF", "1-NIVEL", "3-NIVEIS" };
+    static const char *REFL_LBL[3]  = { "OFF", "HALF 15FPS", "ON 30FPS" };
+
+    float ry = my + 44.0f * sc;
+    float rh = 16.0f * sc;
+    for (int i = 0; i < n_items; i++) {
+        const char *label = "";
+        const char *val = "";
+        int state = 1; /* 0=off(red), 1=on(green), 2=mode(yellow) */
+        if (g_mc3_menu_tab == 0) {
+            switch (i) {
+            case 0:  label = "GPU T&L (Vulkan Mali-G31)";     val = g_mc3_cfg.gpu_tl ? "ON" : "OFF (CPU)"; state = g_mc3_cfg.gpu_tl; break;
+            case 1:  label = "Filtro Anisotropico";           val = ANISO_LBL[g_mc3_cfg.aniso_idx]; state = 2; break;
+            case 2:  label = "Texturas";                      val = g_mc3_cfg.tex_en ? "ON" : "OFF"; state = g_mc3_cfg.tex_en; break;
+            case 3:  label = "Iluminacao / Indirect Light";   val = g_mc3_cfg.lighting_en ? "ON" : "OFF"; state = g_mc3_cfg.lighting_en; break;
+            case 4:  label = "Sombras 3D (Stencil)";          val = g_mc3_cfg.shadows_en ? "ON" : "OFF"; state = g_mc3_cfg.shadows_en; break;
+            case 5:  label = "Neblina (Fog)";                 val = g_mc3_cfg.fog_en ? "ON" : "OFF"; state = g_mc3_cfg.fog_en; break;
+            case 6:  label = "Bloom";                         val = BLOOM_LBL[g_mc3_cfg.bloom_mode]; state = g_mc3_cfg.bloom_mode ? 2 : 0; break;
+            case 7:  label = "Reflexos (FBO 0x154000)";       val = REFL_LBL[g_mc3_cfg.refl_mode]; state = g_mc3_cfg.refl_mode ? 2 : 0; break;
+            case 8:  label = "Pos-Proc (FBO 0x156000)";       val = g_mc3_cfg.pp_en ? "ON" : "OFF"; state = g_mc3_cfg.pp_en; break;
+            case 9:  label = "Alpha Test (Cercas/Veg)";       val = g_mc3_cfg.atest_en ? "ON" : "OFF"; state = g_mc3_cfg.atest_en; break;
+            case 10: label = "Blending (Transparencias 3D)";  val = g_mc3_cfg.blend_en ? "ON" : "OFF"; state = g_mc3_cfg.blend_en; break;
+            case 11: label = "Backface Culling (HW)";         val = g_mc3_cfg.cull_en ? "ON" : "OFF"; state = g_mc3_cfg.cull_en; break;
+            }
+        } else if (g_mc3_menu_tab == 1) {
+            label = "Saida de Audio"; val = g_mc3_cfg.audio_mute ? "MUDO" : "ON"; state = !g_mc3_cfg.audio_mute;
+        } else if (g_mc3_menu_tab == 2) {
+            switch (i) {
+            case 0: label = "HUD de Desempenho";              val = g_vk_hud_enabled ? "ON" : "OFF"; state = g_vk_hud_enabled; break;
+            case 1: label = "Gravacao mc3_telemetry.log";     val = g_mc3_cfg.telemetry_log ? "ON" : "OFF"; state = g_mc3_cfg.telemetry_log; break;
+            case 2: label = "Perfil GPU (vk_prof stderr)";    val = g_gpu_prof_en ? "ON" : "OFF"; state = g_gpu_prof_en; break;
+            case 3: label = "Dump de Frame (SIGUSR1)";        val = "[EXECUTAR]"; state = 2; break;
+            }
+        } else if (g_mc3_menu_tab == 3) {
+            switch (i) {
+            case 0: label = "AABB Frustum Cull (CPU)";        val = g_mc3_cfg.aabb_cull_en ? "ON" : "OFF"; state = g_mc3_cfg.aabb_cull_en; break;
+            case 1: label = "Merge de Draws Raw";             val = g_mc3_cfg.draw_merge_en ? "ON" : "OFF"; state = g_mc3_cfg.draw_merge_en; break;
+            case 2: label = "Skip Early 0x154000 (fbo=7)";    val = g_mc3_cfg.skip_early_154 ? "ON" : "OFF"; state = g_mc3_cfg.skip_early_154; break;
+            case 3: label = "Restaurar Padroes";              val = "[RESET]"; state = 2; break;
+            case 4: label = "Fechar Menu";                    val = "[SAIR]"; state = 2; break;
+            }
+        }
+        int sel = (i == g_mc3_menu_cur);
+        if (sel) {
+            vk_hud_push_rect(verts, vcnt, mx + 6.0f * sc, ry - 1.0f * sc, mw - 12.0f * sc, rh - 1.0f * sc,
+                             0.15f, 0.35f, 0.52f, 0.85f);
+        }
+        vk_hud_push_text(verts, vcnt, mx + 14.0f * sc, ry + 3.0f * sc, sc,
+                         sel ? 1.0f : 0.85f, sel ? 1.0f : 0.88f, sel ? 1.0f : 0.92f, 1.0f, label);
+        float vr = (state == 1) ? 0.35f : (state == 2 ? 1.0f : 1.0f);
+        float vg = (state == 1) ? 0.95f : (state == 2 ? 0.85f : 0.35f);
+        float vb = (state == 1) ? 0.45f : (state == 2 ? 0.25f : 0.35f);
+        vk_hud_push_text(verts, vcnt, mx + mw - 110.0f * sc, ry + 3.0f * sc, sc, vr, vg, vb, 1.0f, val);
+        ry += rh;
+    }
+
+    /* Footer: live performance readout + optional toast */
+    float fy = my + mh - 24.0f * sc;
+    vk_hud_push_rect(verts, vcnt, mx, fy, mw, 24.0f * sc, 0.02f, 0.04f, 0.07f, 0.95f);
+    char foot[128];
+    if (g_mc3_menu_toast_frames > 0) {
+        g_mc3_menu_toast_frames--;
+        vk_hud_push_text(verts, vcnt, mx + 10.0f * sc, fy + 4.0f * sc, sc, 0.35f, 0.95f, 0.55f, 1.0f, g_mc3_menu_toast);
+    } else {
+        snprintf(foot, sizeof(foot), "LIVE: G:%4.1f H:%4.1f  FT:%4.1fms  GE:%4.1fms  GPU:%4.1fms  DRW:%u",
+                 snap->guest_fps, snap->host_fps, snap->ft_avg_ms,
+                 snap->ge_cpu_ms, snap->gpu_exec_ms, snap->last_draws);
+        vk_hud_push_text(verts, vcnt, mx + 10.0f * sc, fy + 4.0f * sc, sc, 0.80f, 0.92f, 1.0f, 1.0f, foot);
+    }
+    vk_hud_push_text(verts, vcnt, mx + 10.0f * sc, fy + 14.0f * sc, sc, 0.55f, 0.65f, 0.75f, 1.0f,
+                     "D-PAD:Navegar  A/Dir:Alterar  L1/R1:Abas  FN/B:Fechar");
+}
+
 static void vk_render_hud(VkCommandBuffer cmd) {
-    if (!g_vk_hud_enabled || !g_hud_pipe || !g_hud_vbuf_mapped || !g_hud_ds) return;
+    if ((!g_vk_hud_enabled && !g_mc3_menu_open) || !g_hud_pipe || !g_hud_vbuf_mapped || !g_hud_ds) return;
     if (g_swap_extent.width == 0 || g_swap_extent.height == 0) return;
 
     mc3_tel_snapshot snap;
@@ -1445,6 +1738,8 @@ static void vk_render_hud(VkCommandBuffer cmd) {
 
     vk_hud_vert *verts = (vk_hud_vert *)g_hud_vbuf_mapped;
     int vcnt = 0;
+
+    if (g_vk_hud_enabled) {
 
     float sc = (g_swap_extent.height >= 720u) ? 2.0f : 1.0f;
     float px = 8.0f * sc, py = 8.0f * sc, lh = 10.0f * sc;
@@ -1514,6 +1809,11 @@ static void vk_render_hud(VkCommandBuffer cmd) {
         else if (ms > 33.5f) { br = 0.95f; bg = 0.80f; bb = 0.20f; }
         vk_hud_push_rect(verts, &vcnt, gx + (float)i * bw, ty + gh - bh,
                          bw > 1.2f ? (bw - 0.3f) : bw, bh, br, bg, bb, 0.90f);
+    }
+    } /* end if (g_vk_hud_enabled) */
+
+    if (g_mc3_menu_open) {
+        vk_render_menu_overlay(verts, &vcnt, &snap);
     }
 
     if (vcnt == 0) return;
@@ -2451,7 +2751,7 @@ static void vk_fill_raw_ubo(vk_raw_ubo *u, const psp_xform_state *xf, const psp_
     u->uv_xform[2] = xf->v_scale; u->uv_xform[3] = xf->v_off;
     u->scales_fog[0] = pscale; u->scales_fog[1] = 1.0f; /* SNORM8 normals already in [-1,1] */
     u->scales_fog[2] = st->fog_far; u->scales_fog[3] = st->fog_dist;
-    u->modes[0] = (!st->clear && st->fog_enable) ? 1 : 0;
+    u->modes[0] = (g_mc3_cfg.fog_en && !st->clear && st->fog_enable) ? 1 : 0;
     u->modes[1] = xf->tex_map_mode;
     u->modes[2] = xf->tex_proj_mode;
     u->modes[3] = xf->lt_enable ? xf->cmat : 0;
@@ -2623,8 +2923,11 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
                               (xf->tex_map_mode == 1 && xf->tex_proj_mode >= 2)) ? 1 : 0;
         const uint32_t mat_rgba = xf->material;
 
-        /* Specialized branchless fast-paths for the hottest MC3 vertex formats */
+        /* Specialized bare-metal AArch64 inline-ASM NEON fast-paths (zero stack spills!) */
         if (pfmt == 2 && tfmt == 2 && cfmt == 0 && !need_nrm) {
+#if defined(__aarch64__)
+            vk_unpack_raw_p2t2c0_neon_asm(dst, src_base, nverts, (uint32_t)stride, po, to, mat_rgba);
+#else
             for (uint32_t k = 0; k < nverts; k++) {
                 const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
                 int16_t pq[3]; uint16_t tq[2];
@@ -2635,7 +2938,11 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
                 dst[k].u = (float)tq[0]; dst[k].v = (float)tq[1];
                 dst[k].nx = 0; dst[k].ny = 0; dst[k].nz = 127; dst[k]._npad = 0;
             }
+#endif
         } else if (pfmt == 2 && tfmt == 2 && cfmt == 0 && nfmt == 1) {
+#if defined(__aarch64__)
+            vk_unpack_raw_p2t2c0n1_neon_asm(dst, src_base, nverts, (uint32_t)stride, po, to, no, mat_rgba);
+#else
             for (uint32_t k = 0; k < nverts; k++) {
                 const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
                 int16_t pq[3]; uint16_t tq[2];
@@ -2647,6 +2954,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
                 dst[k].u = (float)tq[0]; dst[k].v = (float)tq[1];
                 dst[k].nx = nq[0]; dst[k].ny = nq[1]; dst[k].nz = nq[2]; dst[k]._npad = 0;
             }
+#endif
         } else if (pfmt == 2 && tfmt == 2 && cfmt == 7 && !need_nrm) {
             for (uint32_t k = 0; k < nverts; k++) {
                 const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
@@ -2756,11 +3064,16 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
         }
     } else if (prim == PSP_PRIM_TRIANGLE_STRIP) {
         uint16_t *p = idst;
-        for (uint32_t k = 0; k + 2u < count; k++) {
-            uint16_t a = RD_IDX(k), b = RD_IDX(k + 1u), c = RD_IDX(k + 2u);
-            if (k & 1u) { p[0] = b; p[1] = a; p[2] = c; }
-            else        { p[0] = a; p[1] = b; p[2] = c; }
-            p += 3;
+        uint32_t k = 0;
+        /* Branchless 2-triangle (even+odd) unrolled strip expansion */
+        for (; k + 3u < count; k += 2u) {
+            uint16_t a = RD_IDX(k), b = RD_IDX(k + 1u), c = RD_IDX(k + 2u), d = RD_IDX(k + 3u);
+            p[0] = a; p[1] = b; p[2] = c;
+            p[3] = c; p[4] = b; p[5] = d;
+            p += 6;
+        }
+        if (k + 2u < count) {
+            p[0] = RD_IDX(k); p[1] = RD_IDX(k + 1u); p[2] = RD_IDX(k + 2u);
         }
     } else if (prim == PSP_PRIM_TRIANGLE_FAN) {
         uint16_t *p = idst;
@@ -2870,7 +3183,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
     tmp.raw_vbase = vbase;
     tmp.raw_first_idx = first_idx;
 
-    if (g_stage.cmd_count > 0u) {
+    if (g_mc3_cfg.draw_merge_en && g_stage.cmd_count > 0u) {
         vk_cmd *prev = &g_stage.cmds[g_stage.cmd_count - 1u];
         if (prev->is_raw && vbase >= prev->raw_vbase &&
             (vbase - prev->raw_vbase) + nverts <= 65535u &&
@@ -3116,11 +3429,34 @@ static void vk_begin_fbo_pass(VkCommandBuffer cmd, vk_fbo_slot *fbo,
     if (g_gpu_prof_en) g_gp_fbo_cnt++;
 }
 
-static volatile sig_atomic_t g_vk_sigusr1_dump = 0;
 static void vk_on_sigusr1(int sig) { (void)sig; g_vk_sigusr1_dump = 1; }
 
 static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_list *fl) {
     if (fl->cmd_count == 0) return;
+
+    /* Apply live anisotropy change from FN dev menu (after fence wait, safe to update descriptors) */
+    if (g_aniso_dirty) {
+        int ai = g_mc3_cfg.aniso_idx;
+        if (ai < 0 || ai > 2) ai = 1;
+        for (int cu = 0; cu < 2; cu++)
+            for (int cv = 0; cv < 2; cv++)
+                if (g_samplers_aniso[ai][cu][cv]) g_samplers[cu][cv] = g_samplers_aniso[ai][cu][cv];
+        for (uint32_t ti = 0; ti < VK_TEX_CACHE_SLOTS; ti++) {
+            vk_tex_entry *te = &g_tex_cache[ti];
+            if (!te->valid || !te->view) continue;
+            for (int cu = 0; cu < 2; cu++) {
+                for (int cv = 0; cv < 2; cv++) {
+                    if (!te->ds[cu][cv]) continue;
+                    VkDescriptorImageInfo ii = { g_samplers[cu][cv], te->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+                    VkWriteDescriptorSet wd = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+                    wd.dstSet = te->ds[cu][cv]; wd.dstBinding = 0; wd.descriptorCount = 1;
+                    wd.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wd.pImageInfo = &ii;
+                    p_vkUpdateDescriptorSets(g_dev, 1, &wd, 0, NULL);
+                }
+            }
+        }
+        g_aniso_dirty = 0;
+    }
 
     uint64_t gp_t0 = g_gpu_prof_en ? vk_now_us() : 0;
     g_gp_fbo_cnt = 0; g_gp_pipe_cnt = 0;
@@ -3261,27 +3597,36 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         }
     }
 
+    /* Snapshot dev menu toggles ONCE per frame into non-volatile locals (zero overhead in inner loop!) */
     static uint32_t s_pp_frame_idx = 0;
     static int s_fbo_154_primed = 0;
-    static int fast_pp_en = -1;
-    if (fast_pp_en < 0) {
-        /* Vulkan 1.3 has ample GPU headroom (~3ms/frame): run FULL reflections
-         * (0x154000 every frame) and FULL post-processing (0x156000 bloom +
-         * 0x15e000 shadow mask) by default! Opt-in to old skip via MC3_FAST_PP=1. */
-        fast_pp_en = (getenv("MC3_FAST_PP") != NULL);
-    }
-    int skip_154_this_frame = (fast_pp_en && s_fbo_154_primed && ((s_pp_frame_idx & 3u) != 0u));
+    const int fast_pp_en    = !g_mc3_cfg.pp_en;
+    const int refl_mode     = g_mc3_cfg.refl_mode;
+    const int skip_early_154 = g_mc3_cfg.skip_early_154;
+    const int cfg_tex_en    = g_mc3_cfg.tex_en;
+    const int cfg_shadows_en = g_mc3_cfg.shadows_en;
+    const int cfg_bloom_mode = g_mc3_cfg.bloom_mode;
+    const int cfg_atest_en  = g_mc3_cfg.atest_en;
+    const int cfg_blend_en  = g_mc3_cfg.blend_en;
+    const int cfg_cull_en   = g_mc3_cfg.cull_en;
+    const int cfg_fog_en    = g_mc3_cfg.fog_en;
+    int skip_154_this_frame = (refl_mode == 0) ||
+                              (refl_mode == 1 && s_fbo_154_primed && ((s_pp_frame_idx & 1u) != 0u));
     s_pp_frame_idx++;
+
+    vk_mt_slot s_prev_ms;
+    vk_tex_entry *s_prev_te = NULL;
+    memset(&s_prev_ms, 0, sizeof(s_prev_ms));
 
     for (uint32_t i = 0; i < fl->cmd_count; i++) {
         s_cmd_ds[i] = g_white_ds;
         const vk_cmd *c = &fl->cmds[i];
         const psp_draw_state *st = &c->st;
-        if (st->clear || !st->tex_enable) continue;
+        if (st->clear || !st->tex_enable || !cfg_tex_en) continue;
         uint32_t target_off = c->target_addr ? (c->target_addr & 0x001FFFFFu) : 0u;
         if (fast_pp_en && (target_off == 0x15e000u || target_off == 0x156000u)) continue;
         if (target_off == 0x15e000u) continue;
-        if (target_off == 0x154000u && (skip_154_this_frame || (s_fbo_154_primed && i < 35u))) continue;
+        if (target_off == 0x154000u && (skip_154_this_frame || (skip_early_154 && s_fbo_154_primed && (i * 2u < fl->cmd_count)))) continue;
 
         uint32_t tphys = st->tex_addr & 0x1FFFFFFFu;
         if (tphys >= 0x04000000u && tphys < 0x04800000u) {
@@ -3329,9 +3674,20 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         } else {
             vk_mt_slot ms;
             vk_fill_mt_slot(&ms, c);
-            const uint8_t *sc = (c->clut_offset != UINT32_MAX && fl->cluts)
-                              ? (fl->cluts + c->clut_offset) : NULL;
-            vk_tex_entry *te = vk_get_cached_tex(cmd, &ms, sc);
+            vk_tex_entry *te = NULL;
+            if (s_prev_te && s_prev_te->valid &&
+                ms.tex_addr == s_prev_ms.tex_addr && ms.data_hash == s_prev_ms.data_hash &&
+                ms.clut_hash == s_prev_ms.clut_hash && ms.tex_fmt == s_prev_ms.tex_fmt &&
+                ms.tex_w == s_prev_ms.tex_w && ms.tex_h == s_prev_ms.tex_h &&
+                ms.clut_start == s_prev_ms.clut_start && ms.clut_mask == s_prev_ms.clut_mask) {
+                te = s_prev_te;
+                g_exec_tex_hits++;
+            } else {
+                const uint8_t *sc = (c->clut_offset != UINT32_MAX && fl->cluts)
+                                  ? (fl->cluts + c->clut_offset) : NULL;
+                te = vk_get_cached_tex(cmd, &ms, sc);
+                if (te) { s_prev_ms = ms; s_prev_te = te; }
+            }
             if (te) {
                 s_cmd_ds[i] = te->ds[st->tex_clamp_u ? 1 : 0][st->tex_clamp_v ? 1 : 0];
             }
@@ -3398,10 +3754,11 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
          * and full 3-level 0x156000 bloom by default on Vulkan.
          * Skip only the broken 0x15e000 pass that reads raw PSP VRAM depth 0x04710000. */
         if (target_off == 0x154000u) {
-            if (skip_154_this_frame || (s_fbo_154_primed && (i * 2u < fl->cmd_count))) continue;
+            if (skip_154_this_frame || (skip_early_154 && s_fbo_154_primed && (i * 2u < fl->cmd_count))) continue;
             s_fbo_154_primed = 1;
         }
         if (!st->clear) {
+            if (!cfg_shadows_en && st->stencil_enable && !st->through) continue;
             uint32_t tphys_pp = st->tex_addr & 0x1FFFFFFFu;
             if (target_off == 0x15e000u) continue;
             if (target_off == 0x156000u && st->tex_enable && tphys_pp == 0x04710000u) continue;
@@ -3410,19 +3767,12 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 st->stencil_enable && st->blend && st->blend_src == 10 && (st->blend_sfix & 0xFFFFFFu) == 0u) {
                 continue; /* C096: shadow-mask composite paired with broken 0x04710000 depth read */
             }
-            if (fast_pp_en) {
+            if (fast_pp_en || cfg_bloom_mode == 0) {
                 if (target_off == 0x156000u) continue;
                 if (target_off < 0x154000u && st->tex_enable && tphys_pp == 0x04156000u) continue;
             }
         }
-        /* Clean 1-level bloom (C087..C090) by default on Vulkan: keeps smooth full-screen
-         * bloom glow without C091..C096 partial-FBO box seams or mid-frame tile flushes.
-         * Opt-in to 3-level bloom via MC3_FULL_BLOOM=1. */
-        static int fast_bloom_en = -1;
-        if (fast_bloom_en < 0) {
-            fast_bloom_en = (getenv("MC3_FULL_BLOOM") == NULL);
-        }
-        if (fast_bloom_en && !st->clear && !st->ztest && !st->stencil_enable) {
+        if (cfg_bloom_mode == 1 && !st->clear && !st->ztest && !st->stencil_enable) {
             uint32_t tphys_b = st->tex_addr & 0x1FFFFFFFu;
             if (target_off == 0x156000u && st->sc_x1 < 200 && st->sc_y1 < 120) {
                 continue; /* skip C103/C104/C106/C107 bloom levels 2 & 3 */
@@ -3586,7 +3936,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
 
         /* Alpha-test no-op elimination */
         int eff_atest = 0;
-        if (!st->clear && st->atest) {
+        if (!st->clear && st->atest && cfg_atest_en) {
             int am = st->atest_mask & 0xFF;
             int ar = st->atest_ref & am;
             int af = st->atest_func;
@@ -3595,7 +3945,8 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         }
 
         int sh_id;
-        if (st->clear || (!st->tex_enable && !eff_atest)) {
+        int eff_tex_en = st->tex_enable && (cfg_tex_en || st->through);
+        if (st->clear || (!eff_tex_en && !eff_atest)) {
             sh_id = VK_SH_NOTEX;
             if (g_gpu_prof_en) g_gp_sh_nt++;
         } else if (c->mt_count > 1) {
@@ -3607,7 +3958,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         }
 
         /* Compute blend & color-mask state for pipeline lookup */
-        int blend_en = (!st->clear && st->blend) ? 1 : 0;
+        int blend_en = (!st->clear && st->blend && (cfg_blend_en || st->through)) ? 1 : 0;
         VkBlendOp bop = blend_en ? vk_map_blend_op(st->blend_op) : VK_BLEND_OP_ADD;
         VkBlendFactor bsrc = blend_en ? vk_map_blend_factor(st->blend_src, 1, st->blend_sfix) : VK_BLEND_FACTOR_ONE;
         VkBlendFactor bdst = blend_en ? vk_map_blend_factor(st->blend_dst, 0, st->blend_dfix) : VK_BLEND_FACTOR_ZERO;
@@ -3682,7 +4033,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         /* Dynamic cull mode:
          * - CPU-staged draws are already culled in 2D by vk_tri_culled_2d -> CULL_NONE.
          * - Raw GPU T&L draws use Mali-G31 hardware culling (no -clip.y flip in raw VS). */
-        int want_cull = (c->is_raw && !st->clear && st->cull_enable) ? 1 : 0;
+        int want_cull = (c->is_raw && !st->clear && st->cull_enable && cfg_cull_en) ? 1 : 0;
         if (want_cull != c_cull || (want_cull && st->cull_dir != c_cdir)) {
             p_vkCmdSetCullMode(cmd, want_cull ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
             if (want_cull) {
@@ -3768,7 +4119,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         } else {
             pc.fbo_uv[0] = 1.0f; pc.fbo_uv[1] = 1.0f; pc.fbo_uv[2] = 0.0f; pc.fbo_uv[3] = 0.0f;
         }
-        int fog_en = (!st->clear && st->fog_enable) ? 1 : 0;
+        int fog_en = (cfg_fog_en && !st->clear && st->fog_enable) ? 1 : 0;
         pc.fog_col_en[0] = (float)(st->fog_color & 0xFFu) / 255.0f;
         pc.fog_col_en[1] = (float)((st->fog_color >> 8) & 0xFFu) / 255.0f;
         pc.fog_col_en[2] = (float)((st->fog_color >> 16) & 0xFFu) / 255.0f;
@@ -3988,10 +4339,21 @@ static void vk_shutdown(void) {
 }
 
 static int vk_init(int w, int h) {
+    mc3_dev_cfg_defaults(&g_mc3_cfg);
+    if (getenv("MC3_FAST_PP"))    g_mc3_cfg.pp_en = 0;
+    if (getenv("MC3_FULL_BLOOM")) g_mc3_cfg.bloom_mode = 2;
+    if (getenv("MC3_NO_REFL"))    g_mc3_cfg.refl_mode = 0;
+    else if (getenv("MC3_HALF_REFL")) g_mc3_cfg.refl_mode = 1;
+    if (getenv("MC3_NO_AABB"))    g_mc3_cfg.aabb_cull_en = 0;
+    if (getenv("MC3_MENU_OPEN"))  g_mc3_menu_open = 1;
+    g_mc3_audio_mute   = g_mc3_cfg.audio_mute;
+    g_mc3_lighting_en  = g_mc3_cfg.lighting_en;
+    g_mc3_aabb_cull_en = g_mc3_cfg.aabb_cull_en;
 #ifdef PSP_RENDER_HAS_DRAW_RAW
     {
         const char *ge_tl = getenv("MC3_GPU_TL");
         if (getenv("MC3_NO_GPU_TL") || (ge_tl && ge_tl[0] == '0')) {
+            g_mc3_cfg.gpu_tl = 0;
             psp_render_vulkan.draw_raw = NULL;
         }
     }
@@ -4143,21 +4505,33 @@ static int vk_init(int w, int h) {
         g_fbo_h = (g_viewport_h >= 272) ? (g_viewport_h <= 1088 ? g_viewport_h : 1088) : 272;
     }
 
-    /* Samplers */
-    for (int cu = 0; cu < 2; cu++) {
-        for (int cv = 0; cv < 2; cv++) {
-            VkSamplerCreateInfo si = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-            si.magFilter = VK_FILTER_LINEAR;
-            si.minFilter = VK_FILTER_LINEAR;
-            si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-            si.addressModeU = cu ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
-            si.addressModeV = cv ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
-            si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            si.anisotropyEnable = (g_max_aniso > 1.0f) ? VK_TRUE : VK_FALSE;
-            si.maxAnisotropy = g_max_aniso;
-            si.maxLod = 12.0f;
-            p_vkCreateSampler(g_dev, &si, NULL, &g_samplers[cu][cv]);
+    /* Samplers: pre-create 1x, 2x, 4x anisotropy tiers for instant live switching in FN menu */
+    {
+        static const float ANISO_LEVELS[3] = { 1.0f, 2.0f, 4.0f };
+        g_mc3_cfg.aniso_idx = (g_max_aniso <= 1.1f) ? 0 : (g_max_aniso >= 3.5f ? 2 : 1);
+        for (int ai = 0; ai < 3; ai++) {
+            float a = ANISO_LEVELS[ai];
+            if (a > props.limits.maxSamplerAnisotropy) a = props.limits.maxSamplerAnisotropy;
+            if (!feats.samplerAnisotropy) a = 1.0f;
+            for (int cu = 0; cu < 2; cu++) {
+                for (int cv = 0; cv < 2; cv++) {
+                    VkSamplerCreateInfo si = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+                    si.magFilter = VK_FILTER_LINEAR;
+                    si.minFilter = VK_FILTER_LINEAR;
+                    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                    si.addressModeU = cu ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+                    si.addressModeV = cv ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+                    si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                    si.anisotropyEnable = (a > 1.0f) ? VK_TRUE : VK_FALSE;
+                    si.maxAnisotropy = a;
+                    si.maxLod = 12.0f;
+                    p_vkCreateSampler(g_dev, &si, NULL, &g_samplers_aniso[ai][cu][cv]);
+                }
+            }
         }
+        for (int cu = 0; cu < 2; cu++)
+            for (int cv = 0; cv < 2; cv++)
+                g_samplers[cu][cv] = g_samplers_aniso[g_mc3_cfg.aniso_idx][cu][cv];
     }
     {
         VkSamplerCreateInfo si = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
@@ -4655,6 +5029,41 @@ void vulkan_present_loop(void) {
             int hud_combo = ((pad_buttons & 0x0201u) == 0x0201u);
             if (hud_combo && !prev_hud_combo) g_vk_hud_enabled = !g_vk_hud_enabled;
             prev_hud_combo = hud_combo;
+
+            /* Toggle FN Dev/Graphics Submenu on R36S FN button (GUIDE / raw btn 10) or F1/Tab */
+            static int prev_fn = 0;
+            int fn_now = 0;
+            if (g_gamepad) {
+                if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_GUIDE)) fn_now = 1;
+                SDL_Joystick *gj = SDL_GameControllerGetJoystick(g_gamepad);
+                if (gj && SDL_JoystickNumButtons(gj) > 10 && SDL_JoystickGetButton(gj, 10)) fn_now = 1;
+            } else if (g_joystick) {
+                if (SDL_JoystickNumButtons(g_joystick) > 10 && SDL_JoystickGetButton(g_joystick, 10)) fn_now = 1;
+            }
+            const Uint8 *ks = SDL_GetKeyboardState(NULL);
+            if (ks && (ks[SDL_SCANCODE_F1] || ks[SDL_SCANCODE_TAB])) fn_now = 1;
+            if (fn_now && !prev_fn) g_mc3_menu_open = !g_mc3_menu_open;
+            prev_fn = fn_now;
+
+            /* Navigate submenu when open (blocks game input so car doesn't move) */
+            static uint32_t prev_mbtn = 0;
+            if (g_mc3_menu_open) {
+                uint32_t mbtn = all_buttons;
+                uint32_t edge = mbtn & ~prev_mbtn;
+                int cnt = vk_menu_tab_count(g_mc3_menu_tab);
+                if (edge & 0x0010u) { g_mc3_menu_cur = (g_mc3_menu_cur + cnt - 1) % cnt; } /* UP */
+                if (edge & 0x0040u) { g_mc3_menu_cur = (g_mc3_menu_cur + 1) % cnt; }       /* DOWN */
+                if (edge & 0x0100u) { g_mc3_menu_tab = (g_mc3_menu_tab + 3) % 4; g_mc3_menu_cur = 0; } /* L1 */
+                if (edge & 0x0200u) { g_mc3_menu_tab = (g_mc3_menu_tab + 1) % 4; g_mc3_menu_cur = 0; } /* R1 */
+                if (edge & 0x0080u) { vk_menu_apply_item(g_mc3_menu_tab, g_mc3_menu_cur, -1); }        /* LEFT */
+                if (edge & (0x0020u | 0x4000u)) { vk_menu_apply_item(g_mc3_menu_tab, g_mc3_menu_cur, +1); } /* RIGHT / A */
+                if (edge & 0x2000u) { g_mc3_menu_open = 0; } /* B / Circle closes menu */
+                prev_mbtn = mbtn;
+                all_buttons = 0;
+                lx = 128; ly = 128;
+            } else {
+                prev_mbtn = all_buttons;
+            }
         }
         if (getenv("MC3_AUTO_CROSS")) {
             static uint32_t auto_tick = 0;

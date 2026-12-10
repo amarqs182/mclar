@@ -1568,10 +1568,15 @@ static void SDLCALL gles_audio_callback(void *userdata, Uint8 *stream, int len) 
                               (active_chs > 0) ? min_buf : 0u,
                               max_buf, underrun_ch, underrun_avail, underrun_need);
 
-    for (int i = 0; i < frames * 2; i++) {
-        int32_t v = mix[i];
-        if (v > 32767) v = 32767; else if (v < -32768) v = -32768;
-        out[i] = (int16_t)v;
+    extern volatile int g_mc3_audio_mute;
+    if (g_mc3_audio_mute) {
+        memset(out, 0, (size_t)frames * 4u);
+    } else {
+        for (int i = 0; i < frames * 2; i++) {
+            int32_t v = mix[i];
+            if (v > 32767) v = 32767; else if (v < -32768) v = -32768;
+            out[i] = (int16_t)v;
+        }
     }
 }
 

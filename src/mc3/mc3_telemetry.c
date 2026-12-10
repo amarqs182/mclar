@@ -39,6 +39,11 @@ typedef struct {
 
 static pthread_mutex_t g_tel_mtx = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g_tel_fp = NULL;
+static volatile int g_tel_log_en = 1;
+
+void mc3_telemetry_set_log_enabled(int en) {
+    g_tel_log_en = en ? 1 : 0;
+}
 static int g_tel_inited = 0;
 static uint64_t g_start_us = 0;
 static uint64_t g_last_sec_flush_us = 0;
@@ -211,7 +216,7 @@ void mc3_telemetry_init(const char *log_path, const char *backend) {
     } else {
         snprintf(g_log_path, sizeof(g_log_path), "%s", path);
         g_tel_fp = fopen(g_log_path, "w");
-        if (g_tel_fp) {
+        if (g_tel_fp && g_tel_log_en) {
             time_t now_t = time(NULL);
             struct tm tm_now;
             localtime_r(&now_t, &tm_now);
@@ -302,7 +307,7 @@ void mc3_telemetry_on_guest_frame(double ft_ms, double ge_cpu_ms, double pace_wa
     if (ft_ms > 45.0) {
         double t_sec = (double)(now - g_start_us) / 1000000.0;
         record_worst_spike(t_sec, "GUEST", ft_ms, ge_cpu_ms, g_snap_gpu_ms, draws, verts);
-        if (g_tel_fp) {
+        if (g_tel_fp && g_tel_log_en) {
             uint64_t ep = now / 1000000ULL;
             if (ep != g_spike_sec_epoch) {
                 g_spike_sec_epoch = ep;
@@ -347,7 +352,7 @@ void mc3_telemetry_on_guest_frame(double ft_ms, double ge_cpu_ms, double pace_wa
         g_aud_max_gap_snap = g_aud_max_gap_sec;
         g_aud_cb_gap_snap = g_aud_cb_gap_sec_out;
 
-        if (g_tel_fp) {
+        if (g_tel_fp && g_tel_log_en) {
             uint64_t tex_tot = g_tex_hits_sec + g_tex_misses_sec;
             double hit_pct = tex_tot ? (100.0 * (double)g_tex_hits_sec / (double)tex_tot) : 100.0;
             uint32_t avg_draws = g_guest_frames_sec ? (uint32_t)(g_draws_sum_sec / g_guest_frames_sec) : 0u;
@@ -429,7 +434,7 @@ void mc3_telemetry_on_gpu_frame(double host_ft_ms, double gpu_exec_ms,
     if (gpu_exec_ms > 20.0) {
         double t_sec = (double)(now - g_start_us) / 1000000.0;
         record_worst_spike(t_sec, "GPU", gpu_exec_ms, g_snap_ge_ms, gpu_exec_ms, g_snap_draws, g_snap_verts);
-        if (g_tel_fp) {
+        if (g_tel_fp && g_tel_log_en) {
             uint64_t ep = now / 1000000ULL;
             if (ep != g_spike_sec_epoch) {
                 g_spike_sec_epoch = ep;
