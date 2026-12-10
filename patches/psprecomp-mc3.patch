@@ -5204,7 +5204,7 @@ index dca3249..ca43d13 100644
  
          g_deliveries++;
 diff --git c/src/hle/iofilemgr.c w/src/hle/iofilemgr.c
-index 0b81a4b..d14cc91 100644
+index 0b81a4b..6148c7b 100644
 --- c/src/hle/iofilemgr.c
 +++ w/src/hle/iofilemgr.c
 @@ -58,6 +58,10 @@ void psp_io_set_root(const char *root) {
@@ -5218,7 +5218,18 @@ index 0b81a4b..d14cc91 100644
  void psp_io_reset(void) {
      for (int i = 0; i < MAX_FILES; i++) {
          if (g_file[i].used && g_file[i].f) fclose(g_file[i].f);
-@@ -248,21 +252,35 @@ static void hle_Close(void) {
+@@ -124,6 +128,10 @@ static void hle_Open(void) {
+ 
+     FILE *f = fopen(host, mode);
+     if (!f && (flags & PSP_O_CREAT)) f = fopen(host, "w+b");
++    /* Large read-ahead buffer for read-only disc/ISO/PMF/ARC streaming on SD cards */
++    if (f && !(flags & (PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC | PSP_O_APPEND))) {
++        setvbuf(f, NULL, _IOFBF, 262144);
++    }
+     /* PSPRECOMP_TRACE_IO=1 names every open and whether it worked. A game
+      * that cannot find its assets usually does not crash; it waits. */
+     if (getenv("PSPRECOMP_TRACE_IO"))
+@@ -248,21 +256,35 @@ static void hle_Close(void) {
  static void hle_Read(void) {
      io_file *h = fd_arg();
      uint32_t dst = psp_arg(1), size = psp_arg(2);
@@ -5262,7 +5273,7 @@ index 0b81a4b..d14cc91 100644
      }
      free(tmp);
      g_bytes_read += got;
-@@ -372,11 +390,12 @@ static void hle_Dread(void) {
+@@ -372,11 +394,12 @@ static void hle_Dread(void) {
      name = de->d_name;
  #endif
  
@@ -5280,7 +5291,7 @@ index 0b81a4b..d14cc91 100644
  
      psp_ret(1);                       /* more entries may follow */
  }
-@@ -412,6 +431,16 @@ static void hle_ReadAsync(void) {
+@@ -412,6 +435,16 @@ static void hle_ReadAsync(void) {
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
@@ -5297,7 +5308,7 @@ index 0b81a4b..d14cc91 100644
  static void hle_WaitAsync(void) {
      io_file *h = fd_arg();
      uint32_t res_ptr = psp_arg(1);
-@@ -423,9 +452,22 @@ static void hle_WaitAsync(void) {
+@@ -423,9 +456,22 @@ static void hle_WaitAsync(void) {
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
@@ -5322,7 +5333,7 @@ index 0b81a4b..d14cc91 100644
      if (cmd == 0x02425818u && indata) { /* ms0: free space */
          uint32_t ptr = psp_read32(indata);
          if (ptr) {
-@@ -435,6 +477,8 @@ static void hle_Devctl(void) {
+@@ -435,6 +481,8 @@ static void hle_Devctl(void) {
              psp_write32(ptr + 12,   512u); /* sectorSize */
              psp_write32(ptr + 16,    64u); /* sectorCount (32 KB/cluster -> 1 GB free) */
          }
@@ -5331,7 +5342,7 @@ index 0b81a4b..d14cc91 100644
      }
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
-@@ -451,9 +495,10 @@ void psp_io_register(void) {
+@@ -451,9 +499,10 @@ void psp_io_register(void) {
      psp_hle_register(0xE23EEC33, "IoFileMgrForUser", "sceIoWaitAsync",    hle_WaitAsync);
      psp_hle_register(0x35DBD746, "IoFileMgrForUser", "sceIoWaitAsyncCB",  hle_WaitAsync);
      psp_hle_register(0x3251EA56, "IoFileMgrForUser", "sceIoPollAsync",    hle_WaitAsync);
@@ -5344,7 +5355,7 @@ index 0b81a4b..d14cc91 100644
      psp_hle_register(0xB29DDF9C, "IoFileMgrForUser", "sceIoDopen",        hle_Dopen);
      psp_hle_register(0xE3EB004C, "IoFileMgrForUser", "sceIoDread",        hle_Dread);
 diff --git c/src/hle/misc.c w/src/hle/misc.c
-index d5b7acc..4734063 100644
+index d5b7acc..5595ccb 100644
 --- c/src/hle/misc.c
 +++ w/src/hle/misc.c
 @@ -9,12 +9,15 @@
@@ -5473,7 +5484,7 @@ index d5b7acc..4734063 100644
  
  /* The blocking forms hold the caller while the hardware drains a buffer, and
   * that is what paces a game's audio thread. Returning at once lets a mixer
-@@ -309,26 +371,45 @@ static uint64_t host_now_us(void) {
+@@ -309,26 +371,67 @@ static uint64_t host_now_us(void) {
  static uint64_t g_audio_due_us[AUDIO_CHANNELS];
  #endif
  
@@ -5491,18 +5502,39 @@ index d5b7acc..4734063 100644
      const uint64_t play_us = (uint64_t)samples * 1000000u / 44100u;
  #if PSPRECOMP_REAL_THREADS
 -    if (ch < AUDIO_CHANNELS) {
--        uint64_t now = host_now_us();
++    if (g_audio_buffered_fn && ch < AUDIO_CHANNELS) {
++        uint32_t low_water = (samples > 1024u) ? samples : 1024u;
++        uint32_t cur_buf = g_audio_buffered_fn((int)ch);
++        if (cur_buf <= samples && g_audio_blocks > 4u) {
++            g_audio_underruns_hle++;
++        }
++        /* PLL-anchored monotonic pacer: keeps guest audio clock rock-steady
++         * even when PipeWire/ALSA drains the host ring in 64-80ms bursts. */
+         uint64_t now = host_now_us();
 -        if (g_audio_due_us[ch] < now) g_audio_due_us[ch] = now;   /* underrun */
 -        g_audio_due_us[ch] += play_us;
 -        while (host_now_us() + play_us < g_audio_due_us[ch]) psp_threadman_yield();
-+    if (g_audio_buffered_fn && ch < AUDIO_CHANNELS) {
-+        uint32_t target = samples * 2u;
-+        if (target < 3072u) target = 3072u;
-+        if (g_audio_buffered_fn((int)ch) <= samples && g_audio_blocks > 4u) {
-+            g_audio_underruns_hle++;
-+        }
-+        while (!psp_exit_requested() && g_audio_buffered_fn((int)ch) >= target) {
-+            psp_threadman_yield();
++        if (cur_buf < low_water) {
++            g_audio_due_us[ch] = now;
++        } else {
++            if (g_audio_due_us[ch] == 0 || g_audio_due_us[ch] + 100000u < now) {
++                g_audio_due_us[ch] = now;
++            }
++            int64_t adj = 0;
++            if (cur_buf > 5120u) adj = 500;
++            else if (cur_buf < 3072u) adj = -500;
++            int64_t step = (int64_t)play_us + adj;
++            if (step < 1000) step = 1000;
++            g_audio_due_us[ch] += (uint64_t)step;
++            if (g_audio_due_us[ch] > now + play_us * 2u) {
++                g_audio_due_us[ch] = now + play_us;
++            }
++            while (!psp_exit_requested()) {
++                uint32_t b = g_audio_buffered_fn((int)ch);
++                if (b < low_water) break;
++                if (host_now_us() >= g_audio_due_us[ch] && b < 8192u) break;
++                psp_threadman_yield();
++            }
 +        }
 +    } else {
 +        uint64_t lead_us = play_us * 2u;
@@ -5527,7 +5559,7 @@ index d5b7acc..4734063 100644
  
  /* The sample count a channel outputs per call. It is set at reserve time and
   * changed here; ignoring the change left WTF's channel at its reserved length,
-@@ -358,21 +439,97 @@ static void hle_Output2ChangeLength(void) {
+@@ -358,21 +461,133 @@ static void hle_Output2ChangeLength(void) {
      if (samples) g_audio2_samples = samples;
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
@@ -5544,17 +5576,53 @@ index d5b7acc..4734063 100644
 +    const uint64_t play_us = (uint64_t)g_audio2_samples * 1000000u / 44100u;
 +#if PSPRECOMP_REAL_THREADS
 +    if (g_audio_buffered_fn) {
-+        uint32_t target = g_audio2_samples + 1024u;
-+        if (target < 3072u) target = 3072u;
++        /* PipeWire on ArchR/RK3326 can burst-drain up to ~115ms (~5100 samples)
++         * during heavy in-game frames.  Keep a ~140ms (6144-sample) PLL target
++         * on aarch64 and refill up to ~116ms (5120 samples) before yielding so
++         * the ring never drains to 0ms in-game while staying rock-steady in FMV. */
++#if defined(__aarch64__)
++        uint32_t low_water  = (g_audio2_samples > 4096u) ? g_audio2_samples : 4096u;
++        uint32_t pll_lo     = 5120u;
++        uint32_t pll_hi     = 7168u;
++        uint32_t high_water = 10240u;
++        uint32_t refill_to  = 5120u;
++#else
++        uint32_t low_water  = (g_audio2_samples > 2048u) ? g_audio2_samples : 2048u;
++        uint32_t pll_lo     = 3584u;
++        uint32_t pll_hi     = 5632u;
++        uint32_t high_water = 8192u;
++        uint32_t refill_to  = 3072u;
++#endif
 +        if (buf_before == 0u && g_audio_blocks > 4u) {
 +            g_audio_underruns_hle++;
 +        }
++        uint64_t now = host_now_us();
++        uint32_t cur_buf = g_audio_buffered_fn(8);
 +        int yielded = 0;
-+        while (!psp_exit_requested() && g_audio_buffered_fn(8) >= target) {
-+            yielded = 1;
-+            psp_threadman_yield();
++        if (cur_buf < low_water) {
++            g_audio2_due_us = now;
++        } else {
++            if (g_audio2_due_us == 0 || g_audio2_due_us + 100000u < now) {
++                g_audio2_due_us = now;
++            }
++            int64_t adj = 0;
++            if (cur_buf > pll_hi) adj = 500;
++            else if (cur_buf < pll_lo) adj = -500;
++            int64_t step = (int64_t)play_us + adj;
++            if (step < 1000) step = 1000;
++            g_audio2_due_us += (uint64_t)step;
++            if (g_audio2_due_us > now + play_us * 2u) {
++                g_audio2_due_us = now + play_us;
++            }
++            while (!psp_exit_requested()) {
++                uint32_t b = g_audio_buffered_fn(8);
++                if (b < low_water) break;
++                if (host_now_us() >= g_audio2_due_us && b < high_water) break;
++                yielded = 1;
++                psp_threadman_yield();
++            }
 +        }
-+        if (!yielded && !psp_exit_requested() && g_audio_buffered_fn(8) >= g_audio2_samples) {
++        if (!yielded && !psp_exit_requested() && g_audio_buffered_fn(8) >= refill_to) {
 +            psp_threadman_yield();
 +        }
 +    } else {
@@ -5632,7 +5700,7 @@ index d5b7acc..4734063 100644
  } atrac_slot;
  static atrac_slot g_atrac[MAX_ATRAC];
  
-@@ -381,21 +538,111 @@ static atrac_slot *atrac_get(int32_t id) {
+@@ -381,21 +596,111 @@ static atrac_slot *atrac_get(int32_t id) {
      return &g_atrac[id];
  }
  
@@ -5753,7 +5821,7 @@ index d5b7acc..4734063 100644
          psp_ret((uint32_t)i);
          return;
      }
-@@ -405,7 +652,8 @@ static void hle_AtracSetDataAndGetID(void) {
+@@ -405,7 +710,8 @@ static void hle_AtracSetDataAndGetID(void) {
  static void hle_AtracReleaseAtracID(void) {
      atrac_slot *s = atrac_get((int32_t)psp_arg(0));
      if (!s) { psp_ret(0x80630004u); return; }
@@ -5763,7 +5831,7 @@ index d5b7acc..4734063 100644
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
-@@ -416,21 +664,92 @@ static void hle_AtracDecodeData(void) {
+@@ -416,21 +722,92 @@ static void hle_AtracDecodeData(void) {
      uint32_t out_n       = psp_arg(2);
      uint32_t out_end     = psp_arg(3);
      uint32_t out_remain  = psp_arg(4);
@@ -5867,7 +5935,7 @@ index d5b7acc..4734063 100644
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
-@@ -438,7 +757,7 @@ static void hle_AtracGetRemainFrame(void) {
+@@ -438,7 +815,7 @@ static void hle_AtracGetRemainFrame(void) {
      atrac_slot *s = atrac_get((int32_t)psp_arg(0));
      uint32_t out_remain = psp_arg(1);
      if (!s) { psp_ret(0x80630004u); return; }
@@ -5876,7 +5944,7 @@ index d5b7acc..4734063 100644
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
-@@ -448,15 +767,53 @@ static void hle_AtracGetStreamDataInfo(void) {
+@@ -448,15 +825,53 @@ static void hle_AtracGetStreamDataInfo(void) {
      uint32_t write_ptr = psp_arg(1);
      uint32_t avail_ptr = psp_arg(2);
      uint32_t roff_ptr  = psp_arg(3);
@@ -5933,7 +6001,7 @@ index d5b7acc..4734063 100644
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
-@@ -472,7 +829,7 @@ static void hle_AtracGetBitrate(void) {
+@@ -472,7 +887,7 @@ static void hle_AtracGetBitrate(void) {
      atrac_slot *s = atrac_get((int32_t)psp_arg(0));
      uint32_t out_br = psp_arg(1);
      if (!s) { psp_ret(0x80630004u); return; }
@@ -5942,7 +6010,7 @@ index d5b7acc..4734063 100644
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
-@@ -483,7 +840,7 @@ static void hle_AtracSetLoopNum(void) {
+@@ -483,7 +898,7 @@ static void hle_AtracSetLoopNum(void) {
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
  
@@ -5951,7 +6019,7 @@ index d5b7acc..4734063 100644
  
  static int g_msg_dialog_status = 0;
  static int g_savedata_status = 0;
-@@ -517,12 +874,134 @@ static void hle_UtilityMsgDialogGetStatus(void) {
+@@ -517,12 +932,134 @@ static void hle_UtilityMsgDialogGetStatus(void) {
      psp_ret((uint32_t)st);
  }
  
@@ -6088,7 +6156,7 @@ index d5b7acc..4734063 100644
          psp_write32(p + 0x1Cu, res);
      }
      g_savedata_status = 2;
-@@ -544,7 +1023,36 @@ static void hle_UtilitySavedataGetStatus(void) {
+@@ -544,7 +1081,36 @@ static void hle_UtilitySavedataGetStatus(void) {
  
  static void hle_UtilityOskInitStart(void) {
      uint32_t p = psp_arg(0);
@@ -6126,7 +6194,7 @@ index d5b7acc..4734063 100644
      g_osk_status = 2;
      psp_ret(SCE_KERNEL_ERROR_OK);
  }
-@@ -563,12 +1071,24 @@ static void hle_UtilityOskGetStatus(void) {
+@@ -563,12 +1129,24 @@ static void hle_UtilityOskGetStatus(void) {
  }
  
  static void hle_UtilityGetSystemParamInt(void) {
@@ -6152,7 +6220,7 @@ index d5b7acc..4734063 100644
  static void hle_MpegRingbufferQueryMemSize(void) {
      int32_t packets = (int32_t)psp_arg(0);
      psp_ret((uint32_t)((packets > 0 ? packets : 1) * 2048));
-@@ -599,6 +1119,7 @@ static void hle_MpegCreate(void) {
+@@ -599,6 +1177,7 @@ static void hle_MpegCreate(void) {
      uint32_t mpeg = psp_arg(0);
      uint32_t data = psp_arg(1);
      uint32_t rb   = psp_arg(3);
@@ -6160,7 +6228,7 @@ index d5b7acc..4734063 100644
      if (rb) g_mpeg_rb = rb;
      if (mpeg) psp_write32(mpeg, data ? data : 0x08000000u);
      psp_ret(SCE_KERNEL_ERROR_OK);
-@@ -626,33 +1147,77 @@ static void hle_MpegMallocAvcEsBuf(void) { psp_ret(1u); }
+@@ -626,33 +1205,77 @@ static void hle_MpegMallocAvcEsBuf(void) { psp_ret(1u); }
  static void hle_MpegQueryAtracEsSize(void) {
      uint32_t es = psp_arg(1), out = psp_arg(2);
      if (es) psp_write32(es, 2048u);
@@ -6253,7 +6321,7 @@ index d5b7acc..4734063 100644
      psp_threadman_yield();
      psp_ret(avail);
  }
-@@ -660,7 +1225,7 @@ static void hle_MpegRingbufferPut(void) {
+@@ -660,7 +1283,7 @@ static void hle_MpegRingbufferPut(void) {
      uint32_t rb = psp_arg(0);
      int32_t packets = (int32_t)psp_arg(1);
      if (!rb || packets <= 0) { psp_ret(0); return; }
@@ -6262,7 +6330,7 @@ index d5b7acc..4734063 100644
      if ((uint32_t)packets > avail) packets = (int32_t)avail;
      if (packets <= 0) { psp_ret(0); return; }
      uint32_t data = psp_read32(rb + 20u);
-@@ -679,7 +1244,9 @@ static void hle_MpegRingbufferPut(void) {
+@@ -679,7 +1302,9 @@ static void hle_MpegRingbufferPut(void) {
          if ((uint32_t)ret > avail) ret = (int32_t)avail;
      }
      if (ret > 0) {
@@ -6273,7 +6341,7 @@ index d5b7acc..4734063 100644
      }
      psp_threadman_yield();
      psp_ret((uint32_t)ret);
-@@ -697,11 +1264,19 @@ void psp_misc_reset(void) {
+@@ -697,11 +1322,19 @@ void psp_misc_reset(void) {
      g_latch_samples = 0;
      ctrl_unlock();
      memset(g_audio, 0, sizeof g_audio);
@@ -6293,7 +6361,7 @@ index d5b7acc..4734063 100644
      memset(g_atrac, 0, sizeof g_atrac);
  }
  
-@@ -756,8 +1331,8 @@ void psp_misc_register(void) {
+@@ -756,8 +1389,8 @@ void psp_misc_register(void) {
      psp_hle_register(0x5EC81C55, "sceAudio", "sceAudioChReserve",            hle_ChReserve);
      psp_hle_register(0x6FC46853, "sceAudio", "sceAudioChRelease",            hle_ChRelease);
      psp_hle_register(0x136CAF51, "sceAudio", "sceAudioOutputBlocking",       hle_OutputBlocking);
@@ -6304,7 +6372,7 @@ index d5b7acc..4734063 100644
      psp_hle_register(0xB011922F, "sceAudio", "sceAudioGetChannelRestLength", hle_GetChannelRestLength);
      psp_hle_register(0xCB2E439E, "sceAudio", "sceAudioSetChannelDataLen",    hle_SetChannelDataLen);
      psp_hle_register(0x95FD0C2D, "sceAudio", "sceAudioChangeChannelConfig",  hle_ok);
-@@ -790,7 +1365,7 @@ void psp_misc_register(void) {
+@@ -790,7 +1423,7 @@ void psp_misc_register(void) {
      psp_hle_register(0x37295ED8, "sceMpeg", "sceMpegRingbufferConstruct",        hle_MpegRingbufferConstruct);
      psp_hle_register(0xB5F6DC87, "sceMpeg", "sceMpegRingbufferAvailableSize",    hle_MpegRingbufferAvailableSize);
      psp_hle_register(0xD8C5F121, "sceMpeg", "sceMpegCreate",                     hle_MpegCreate);
@@ -6313,7 +6381,7 @@ index d5b7acc..4734063 100644
      psp_hle_register(0x874624D6, "sceMpeg", "sceMpegFinish",                     hle_ok);
      psp_hle_register(0x13407F13, "sceMpeg", "sceMpegRingbufferDestruct",         hle_ok);
      psp_hle_register(0xB240A59E, "sceMpeg", "sceMpegRingbufferPut",              hle_MpegRingbufferPut);
-@@ -801,17 +1376,18 @@ void psp_misc_register(void) {
+@@ -801,17 +1434,18 @@ void psp_misc_register(void) {
      psp_hle_register(0xA780CF7E, "sceMpeg", "sceMpegMallocAvcEsBuf",             hle_MpegMallocAvcEsBuf);
      psp_hle_register(0xCEB870B1, "sceMpeg", "sceMpegFreeAvcEsBuf",               hle_ok);
      psp_hle_register(0xF8DCB679, "sceMpeg", "sceMpegQueryAtracEsSize",           hle_MpegQueryAtracEsSize);
@@ -6340,16 +6408,30 @@ index d5b7acc..4734063 100644
      psp_hle_register(0x6A8C3CD5, "sceAtrac3plus", "sceAtracDecodeData",        hle_AtracDecodeData);
 diff --git c/src/hle/mpeg_ffmpeg.c w/src/hle/mpeg_ffmpeg.c
 new file mode 100644
-index 0000000..d21e218
+index 0000000..527f076
 --- /dev/null
 +++ w/src/hle/mpeg_ffmpeg.c
-@@ -0,0 +1,802 @@
+@@ -0,0 +1,864 @@
 +#include "mpeg_ffmpeg.h"
 +
 +#include <pthread.h>
++#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
++#include <time.h>
 +
++static uint64_t mpeg_now_us(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
++}
++static int mpeg_trace_en(void) {
++    static int en = -1;
++    if (en < 0) en = (getenv("MC3_TRACE_MPEG") != NULL);
++    return en;
++}
++
++#include "psprecomp/hle.h"
 +#include "psprecomp/mem.h"
 +
 +#if PSPRECOMP_HAVE_FFMPEG
@@ -6406,6 +6488,7 @@ index 0000000..d21e218
 +static int64_t g_staged_video_dts   = 86997;
 +static int64_t g_last_video_in_pts  = AV_NOPTS_VALUE;
 +static int64_t g_last_video_out_pts = AV_NOPTS_VALUE;
++static uint64_t g_next_video_us     = 0;
 +
 +static AVCodecContext       *g_audio_ctx         = NULL;
 +static AVPacket             *g_audio_pkt         = NULL;
@@ -6928,6 +7011,7 @@ index 0000000..d21e218
 +    g_staged_video_dts   = 86997;
 +    g_last_video_in_pts  = AV_NOPTS_VALUE;
 +    g_last_video_out_pts = AV_NOPTS_VALUE;
++    g_next_video_us      = 0;
 +    g_audio_staged             = 0;
 +    g_staged_audio_pts         = 90000;
 +    g_audio_pts_base           = AV_NOPTS_VALUE;
@@ -6952,26 +7036,72 @@ index 0000000..d21e218
 +    if (buf_append(&g_ps_buf, data, (size_t)bytes) == 0) {
 +        demux_ps_to_es();
 +    }
++    if (mpeg_trace_en()) {
++        static int cnt = 0;
++        if (cnt++ < 120) {
++            fprintf(stderr, "mpeg_trace t=%.3f FEED bytes=%d es=%zu aes=%zu\n",
++                    (double)mpeg_now_us() / 1e6, bytes, g_es_buf.len, g_audio_es_buf.len);
++        }
++    }
 +    pthread_mutex_unlock(&g_mpeg_mutex);
 +}
 +
 +int psp_mpeg_get_avc_au(int64_t *out_pts, int64_t *out_dts) {
 +    pthread_mutex_lock(&g_mpeg_mutex);
++    uint64_t t0 = mpeg_trace_en() ? mpeg_now_us() : 0;
 +    int r = stage_next_video_frame_locked();
 +    if (r > 0) {
 +        if (out_pts) *out_pts = g_staged_video_pts;
 +        if (out_dts) *out_dts = g_staged_video_dts;
++    }
++    if (t0) {
++        static int cnt = 0;
++        if (cnt++ < 120) {
++            fprintf(stderr, "mpeg_trace t=%.3f GET_AU r=%d dur=%.2fms pts=%lld es=%zu\n",
++                    (double)mpeg_now_us() / 1e6, r, (double)(mpeg_now_us() - t0) / 1000.0,
++                    (long long)g_staged_video_pts, g_es_buf.len);
++        }
 +    }
 +    pthread_mutex_unlock(&g_mpeg_mutex);
 +    return (r > 0) ? 1 : r;
 +}
 +
 +int psp_mpeg_decode_next_frame(uint32_t guest_buf, int frame_width) {
++    /* Pace 29.97fps (.PMF) video decode to 33.367ms/frame so Sony's pmfplayer
++     * A/V sync (±6008-tick deadband) never races ahead at 60fps and then
++     * hard-stalls for 67-83ms waiting for audio PTS to catch up. */
++    uint64_t now = mpeg_now_us();
++    if (g_next_video_us == 0 || g_next_video_us + 66734ULL < now) {
++        g_next_video_us = now + 33367ULL;
++    } else {
++        while (now < g_next_video_us && !psp_exit_requested()) {
++            uint64_t rem = g_next_video_us - now;
++            if (rem > 2000ULL) {
++                psp_threadman_yield();
++            } else if (rem > 250ULL) {
++                psp_threadman_sleep_us(rem - 150ULL);
++            } else {
++                break;
++            }
++            now = mpeg_now_us();
++        }
++        g_next_video_us += 33367ULL;
++        if (g_next_video_us < now) g_next_video_us = now + 33367ULL;
++    }
++
 +    pthread_mutex_lock(&g_mpeg_mutex);
++    uint64_t t0 = mpeg_trace_en() ? mpeg_now_us() : 0;
 +    int r = g_video_staged ? 1 : stage_next_video_frame_locked();
 +    if (r > 0 && g_video_staged) {
 +        r = write_decoded_frame(guest_buf, frame_width);
 +        g_video_staged = 0;
++    }
++    if (t0) {
++        static int cnt = 0;
++        if (cnt++ < 120) {
++            fprintf(stderr, "mpeg_trace t=%.3f DECODE r=%d dur=%.2fms\n",
++                    (double)mpeg_now_us() / 1e6, r, (double)(mpeg_now_us() - t0) / 1000.0);
++        }
 +    }
 +    pthread_mutex_unlock(&g_mpeg_mutex);
 +    return r;

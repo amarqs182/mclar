@@ -462,6 +462,7 @@ typedef struct {
 
 static vk_fbo_slot g_fbos[VK_FBO_SLOTS];
 static vk_fbo_slot *g_last_fbo = NULL;
+static uint32_t g_tex_slots_used = 0;
 
 /* Texture slab allocator */
 typedef struct {
@@ -892,7 +893,9 @@ static vk_tex_entry *vk_get_cached_tex(VkCommandBuffer upload_cmd, const vk_mt_s
 
     vk_tex_entry *slot = &g_tex_cache[lru_idx];
     int can_reuse_img = (slot->valid && slot->tex_w == w && slot->tex_h == h && slot->img != VK_NULL_HANDLE);
-    if (slot->valid) {
+    if (!slot->valid) {
+        g_tex_slots_used++;
+    } else {
         int *pp = &g_tex_buckets[slot->bucket];
         while (*pp > 0) {
             if (*pp == lru_idx + 1) { *pp = slot->hash_next; break; }
@@ -2210,10 +2213,17 @@ static int             g_sw_pending_vcap = 0;
 
 static void *vk_stage_worker_main(void *arg) {
     (void)arg;
-    cpu_set_t cs;
-    CPU_ZERO(&cs);
-    CPU_SET(3, &cs);
-    sched_setaffinity(0, sizeof(cs), &cs);
+#if defined(__linux__) && defined(__aarch64__)
+    if (!getenv("MC3_NO_PIN")) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(3, &cs);
+        sched_setaffinity(0, sizeof(cs), &cs);
+    }
+#endif
+    /* Slightly lower CFS priority than vulkan_present_loop / SDLAudioP2 */
+    int nice_rc = nice(2);
+    (void)nice_rc;
     for (;;) {
         uint32_t h = __atomic_load_n(&g_sw_head, __ATOMIC_RELAXED);
         uint32_t t = __atomic_load_n(&g_sw_tail, __ATOMIC_ACQUIRE);
@@ -3191,6 +3201,30 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             if (target_off == 0x15e000u || target_off == 0x156000u) continue;
             if (target_off < 0x154000u && st->tex_enable &&
                 (tphys_pp == 0x0415e000u || tphys_pp == 0x04156000u)) continue;
+        }
+        /* Fast 1-level bloom on aarch64 (opt-out via MC3_FULL_BLOOM=1, used when MC3_FULL_PP=1) */
+        static int fast_bloom_en = -1;
+        if (fast_bloom_en < 0) {
+#if defined(__aarch64__)
+            fast_bloom_en = (getenv("MC3_FULL_BLOOM") == NULL);
+#else
+            fast_bloom_en = (getenv("MC3_FAST_BLOOM") != NULL);
+#endif
+        }
+        if (fast_bloom_en && !st->clear && !st->ztest && !st->stencil_enable) {
+            uint32_t tphys_b = st->tex_addr & 0x1FFFFFFFu;
+            if (target_off == 0x156000u && tphys_b == 0x04156000u &&
+                st->sc_x1 < 200 && st->sc_y1 < 120) {
+                continue;
+            }
+            if (target_off < 0x154000u && st->tex_enable && tphys_b == 0x04156000u &&
+                st->blend && st->blend_op == 0 && st->blend_dst == 10 &&
+                (st->blend_dfix & 0x00FFFFFFu) == 0x00FFFFFFu &&
+                i > 0u && (fl->cmds[i - 1u].target_addr & 0x001FFFFFu) == 0x156000u &&
+                (fl->cmds[i - 1u].st.tex_addr & 0x1FFFFFFFu) == 0x04156000u &&
+                fl->cmds[i - 1u].st.sc_x1 < 200) {
+                continue;
+            }
         }
 
         /* Resolve VRAM FBO texture source if any. */
@@ -4253,6 +4287,16 @@ static int vk_init(int w, int h) {
         }
     }
 
+    {
+        char vk_ver[32];
+        snprintf(vk_ver, sizeof(vk_ver), "Vulkan %u.%u.%u",
+                 VK_API_VERSION_MAJOR(props.apiVersion),
+                 VK_API_VERSION_MINOR(props.apiVersion),
+                 VK_API_VERSION_PATCH(props.apiVersion));
+        mc3_telemetry_log_video((int)g_swap_extent.width, (int)g_swap_extent.height,
+                                g_viewport_w, g_viewport_h,
+                                0, props.deviceName, vk_ver);
+    }
     fprintf(stderr, "vk: initialized Vulkan 1.3 on %s (API %u.%u.%u, swap=%ux%u, fbo=%dx%d, aniso=%.0fx)\n",
             props.deviceName,
             VK_API_VERSION_MAJOR(props.apiVersion),
@@ -4412,7 +4456,17 @@ void vulkan_present_loop(void) {
         }
         pthread_mutex_unlock(&g_vram_mutex);
 
-        if (!dirty && !g_ever_had_ge_draws) continue;
+        /* Only acquire/blit/present to Wayland when a new guest frame arrived
+         * (matches GLES g_front_dirty), avoiding 60Hz duplicate blits during
+         * 30fps FMV/gameplay and cutting Mali-G31 + Sway compositor heat. */
+        static uint64_t last_present_us = 0;
+        uint64_t now_loop_us = vk_now_us();
+        if (!dirty) {
+            if (!g_ever_had_ge_draws || (last_present_us && (now_loop_us - last_present_us) < 250000ULL)) {
+                continue;
+            }
+        }
+        last_present_us = now_loop_us;
 
         vk_frame_res *fr = &g_frames[g_cur_frame];
         uint64_t t_wait0 = vk_now_us();
@@ -4622,7 +4676,7 @@ void vulkan_present_loop(void) {
             double host_ft_ms = prev_h_us ? ((double)(now_h - prev_h_us) / 1000.0) : 16.667;
             prev_h_us = now_h;
             mc3_telemetry_on_gpu_frame(host_ft_ms, dirty ? gpu_exec_ms : 0.0, tex_up_ms, swap_ms,
-                                       frame_hits, frame_misses, 0u, VK_TEX_CACHE_SLOTS);
+                                       frame_hits, frame_misses, g_tex_slots_used, VK_TEX_CACHE_SLOTS);
         }
     }
     fprintf(stderr, "vk: present loop exiting\n");

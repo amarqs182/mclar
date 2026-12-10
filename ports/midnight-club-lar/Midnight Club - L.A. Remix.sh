@@ -16,8 +16,16 @@
 
 set -eu
 
-# Resolve the directory containing this script (the port root).
-PORT_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# Resolve the port root directory (works whether this script sits in
+# /roms/ports/ or inside /roms/ports/midnight-club-lar/).
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if [ -x "$SCRIPT_DIR/mc3" ]; then
+    PORT_ROOT="$SCRIPT_DIR"
+elif [ -x "$SCRIPT_DIR/midnight-club-lar/mc3" ]; then
+    PORT_ROOT="$SCRIPT_DIR/midnight-club-lar"
+else
+    PORT_ROOT="$SCRIPT_DIR"
+fi
 
 # The recompiled binary lives next to this script.
 BINARY="$PORT_ROOT/mc3"
@@ -69,24 +77,55 @@ fi
 # Library path: PortMaster shared runtime (if declared) + port-local libs.
 export LD_LIBRARY_PATH="$PORT_ROOT/../libs:$PORT_ROOT/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-# Default to the GLES 3.2 backend on RK3326; override with MC3_RENDER.
-MC3_RENDER="${MC3_RENDER:-gles32}"
+# Default to Vulkan 1.3 when libvulkan is available (ArchR / Mali-G31 VK 1.3),
+# falling back to GLES 3.2 otherwise; override with MC3_RENDER.
+if [ -z "${MC3_RENDER:-}" ]; then
+    if [ -e /usr/lib/libvulkan.so.1 ] || [ -e /usr/lib/aarch64-linux-gnu/libvulkan.so.1 ]; then
+        MC3_RENDER="vulkan"
+    else
+        MC3_RENDER="gles32"
+    fi
+fi
 
-# PSP disc paths (disc0:/...) are resolved under <data root>/disc/.
-# Keep the extracted game data beside the port so the runtime can open PCODE
-# and the rest of USRDIR during boot.
+# PSP disc paths (disc0:/..., umd0:) are resolved under <data root>/.
 MC3_DATA="${MC3_DATA:-$PORT_ROOT/data}"
 
-# Max out CPU/GPU/DMC clocks (dArkOS perfmax); the default "ondemand"
-# governors ramp too slowly for a game that is CPU bound on the A35.
-if command -v perfmax >/dev/null 2>&1; then
+# Prioritize CPU (1.416 GHz performance) and cap GPU at 400 MHz simple_ondemand:
+# Vulkan only uses ~3-4ms of GPU record time per frame, so capping GPU at
+# 400 MHz keeps host FPS 1:1 with guest 30 FPS while saving RK3326 thermal budget.
+if [ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
+    echo 1416000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null || true
+    echo performance > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
+    echo simple_ondemand > /sys/class/devfreq/ff400000.gpu/governor 2>/dev/null || true
+    echo 400000000 > /sys/class/devfreq/ff400000.gpu/max_freq 2>/dev/null || true
+    echo performance > /sys/class/devfreq/dmc/governor 2>/dev/null || true
+elif command -v perfmax >/dev/null 2>&1; then
     sudo perfmax performance >/dev/null 2>&1 || true
 fi
+
+# Ensure Wayland SDL video driver is used when running under Sway (ArchR).
+if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -z "${SDL_VIDEODRIVER:-}" ]; then
+    export SDL_VIDEODRIVER=wayland
+fi
+
+# runemu.sh launches ports at nice -19, which starves PipeWire (nice -11) and
+# causes audio crackling; BusyBox renice takes priority directly (no -n flag).
+renice 0 $$ >/dev/null 2>&1 || true
+export PIPEWIRE_LATENCY="${PIPEWIRE_LATENCY:-1024/48000}"
+
+# Run from PORT_ROOT so vk_pipeline_cache.bin is always loaded/saved persistently.
+cd "$PORT_ROOT"
 
 RC=0
 "$BINARY" -e "$EBOOT_PATH" -d "$MC3_DATA" -r "$MC3_RENDER" || RC=$?
 
-if command -v perfmax >/dev/null 2>&1; then
+if [ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
+    echo 1416000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null || true
+    echo ondemand > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
+    echo 650000000 > /sys/class/devfreq/ff400000.gpu/max_freq 2>/dev/null || true
+    echo simple_ondemand > /sys/class/devfreq/ff400000.gpu/governor 2>/dev/null || true
+    echo simple_ondemand > /sys/class/devfreq/dmc/governor 2>/dev/null || true
+elif command -v perfmax >/dev/null 2>&1; then
     sudo perfmax ondemand >/dev/null 2>&1 || true
 fi
 exit $RC
