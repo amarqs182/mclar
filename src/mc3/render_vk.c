@@ -366,9 +366,22 @@ static VkShaderModule g_sm_vs_raw_lit   = VK_NULL_HANDLE;
 static VkShaderModule g_sm_fs[VK_SH_COUNT];
 static VkShaderModule g_sm_vs_quad   = VK_NULL_HANDLE;
 static VkShaderModule g_sm_fs_quad   = VK_NULL_HANDLE;
+static VkShaderModule g_sm_vs_hud    = VK_NULL_HANDLE;
+static VkShaderModule g_sm_fs_hud    = VK_NULL_HANDLE;
 static VkPipeline     g_quad_pipe_swap = VK_NULL_HANDLE;
 static VkPipeline     g_quad_pipe_565  = VK_NULL_HANDLE;
 static VkPipeline     g_quad_pipe_rgba = VK_NULL_HANDLE;
+static VkPipeline     g_hud_pipe       = VK_NULL_HANDLE;
+static VkSampler      g_hud_sampler    = VK_NULL_HANDLE;
+static VkImage        g_hud_img        = VK_NULL_HANDLE;
+static VkDeviceMemory g_hud_mem        = VK_NULL_HANDLE;
+static VkImageView    g_hud_view       = VK_NULL_HANDLE;
+static VkDescriptorSet g_hud_ds        = VK_NULL_HANDLE;
+static VkBuffer       g_hud_vbuf       = VK_NULL_HANDLE;
+static VkDeviceMemory g_hud_vbuf_mem   = VK_NULL_HANDLE;
+static void          *g_hud_vbuf_mapped = NULL;
+static int            g_vk_hud_enabled = 1;
+extern const uint8_t  mc3_hud_font_5x7[95][5];
 
 /* Per-frame-in-flight resources */
 typedef struct {
@@ -1288,6 +1301,213 @@ static VkPipeline vk_create_quad_pipeline(VkFormat color_fmt, int with_depth) {
     VkPipeline pipe = VK_NULL_HANDLE;
     p_vkCreateGraphicsPipelines(g_dev, g_vk_pcache, 1, &pci, NULL, &pipe);
     return pipe;
+}
+
+typedef struct {
+    float x, y;
+    float r, g, b, a;
+    float u, v;
+} vk_hud_vert; /* 32 bytes */
+
+#define VK_MAX_HUD_VERTS 8192
+
+static VkPipeline vk_create_hud_pipeline(VkFormat color_fmt) {
+    VkPipelineShaderStageCreateInfo stages[2];
+    memset(stages, 0, sizeof(stages));
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = g_sm_vs_hud;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = g_sm_fs_hud;
+    stages[1].pName = "main";
+
+    VkVertexInputBindingDescription vbind = { 0, sizeof(vk_hud_vert), VK_VERTEX_INPUT_RATE_VERTEX };
+    VkVertexInputAttributeDescription vattr[3] = {
+        { 0, 0, VK_FORMAT_R32G32_SFLOAT,       0 },
+        { 1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 8 },
+        { 2, 0, VK_FORMAT_R32G32_SFLOAT,       24 },
+    };
+    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    vi.vertexBindingDescriptionCount = 1; vi.pVertexBindingDescriptions = &vbind;
+    vi.vertexAttributeDescriptionCount = 3; vi.pVertexAttributeDescriptions = vattr;
+
+    VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    vp.viewportCount = 1; vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba;
+    memset(&cba, 0, sizeof(cba));
+    cba.blendEnable = VK_TRUE;
+    cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.colorBlendOp = VK_BLEND_OP_ADD;
+    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.alphaBlendOp = VK_BLEND_OP_ADD;
+    cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    cb.attachmentCount = 1; cb.pAttachments = &cba;
+    static const VkDynamicState dyn_states[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dyn = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+    dyn.dynamicStateCount = 2; dyn.pDynamicStates = dyn_states;
+    VkPipelineRenderingCreateInfo rci = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
+    rci.colorAttachmentCount = 1;
+    rci.pColorAttachmentFormats = &color_fmt;
+
+    VkGraphicsPipelineCreateInfo pci = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    pci.pNext = &rci;
+    pci.stageCount = 2; pci.pStages = stages;
+    pci.pVertexInputState = &vi; pci.pInputAssemblyState = &ia;
+    pci.pViewportState = &vp; pci.pRasterizationState = &rs;
+    pci.pMultisampleState = &ms; pci.pColorBlendState = &cb;
+    pci.pDynamicState = &dyn; pci.layout = g_pl_tex1;
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    p_vkCreateGraphicsPipelines(g_dev, g_vk_pcache, 1, &pci, NULL, &pipe);
+    return pipe;
+}
+
+static void vk_hud_push_quad(vk_hud_vert *buf, int *cnt,
+                             float x0, float y0, float w, float h,
+                             float u0, float v0, float u1, float v1,
+                             float r, float g, float b, float a) {
+    if (*cnt + 6 > VK_MAX_HUD_VERTS) return;
+    float sw = (float)g_swap_extent.width, sh = (float)g_swap_extent.height;
+    float nx0 = (2.0f * x0 / sw) - 1.0f;
+    float nx1 = (2.0f * (x0 + w) / sw) - 1.0f;
+    float ny0 = 1.0f - (2.0f * y0 / sh);
+    float ny1 = 1.0f - (2.0f * (y0 + h) / sh);
+    vk_hud_vert v[6] = {
+        {nx0, ny0, r, g, b, a, u0, v0},
+        {nx1, ny0, r, g, b, a, u1, v0},
+        {nx1, ny1, r, g, b, a, u1, v1},
+        {nx0, ny0, r, g, b, a, u0, v0},
+        {nx1, ny1, r, g, b, a, u1, v1},
+        {nx0, ny1, r, g, b, a, u0, v1},
+    };
+    memcpy(&buf[*cnt], v, sizeof(v));
+    *cnt += 6;
+}
+
+static void vk_hud_push_rect(vk_hud_vert *buf, int *cnt, float x, float y, float w, float h,
+                             float r, float g, float b, float a) {
+    vk_hud_push_quad(buf, cnt, x, y, w, h, -1.0f, 0.0f, -1.0f, 0.0f, r, g, b, a);
+}
+
+static void vk_hud_push_text(vk_hud_vert *buf, int *cnt, float x, float y, float scale,
+                             float r, float g, float b, float a, const char *s) {
+    float cw = 5.0f * scale, ch = 7.0f * scale, adv = 6.0f * scale;
+    for (; *s; s++, x += adv) {
+        int c = (unsigned char)*s;
+        if (c < 32 || c > 126) c = '?';
+        int idx = c - 32;
+        if (idx == 0) continue;
+        float u0 = (float)(idx * 6) / 1024.0f;
+        float u1 = (float)(idx * 6 + 5) / 1024.0f;
+        vk_hud_push_quad(buf, cnt, x, y, cw, ch, u0, 0.0f, u1, 7.0f / 8.0f, r, g, b, a);
+    }
+}
+
+static void vk_render_hud(VkCommandBuffer cmd) {
+    if (!g_vk_hud_enabled || !g_hud_pipe || !g_hud_vbuf_mapped || !g_hud_ds) return;
+    if (g_swap_extent.width == 0 || g_swap_extent.height == 0) return;
+
+    mc3_tel_snapshot snap;
+    mc3_telemetry_get_snapshot(&snap);
+
+    vk_hud_vert *verts = (vk_hud_vert *)g_hud_vbuf_mapped;
+    int vcnt = 0;
+
+    float sc = (g_swap_extent.height >= 720u) ? 2.0f : 1.0f;
+    float px = 8.0f * sc, py = 8.0f * sc, lh = 10.0f * sc;
+    float pw = 356.0f * sc, gh = 34.0f * sc;
+    float ph = 6.0f * sc + 5.0f * lh + gh + 10.0f * sc;
+
+    vk_hud_push_rect(verts, &vcnt, px, py, pw, ph, 0.04f, 0.06f, 0.09f, 0.78f);
+    vk_hud_push_rect(verts, &vcnt, px, py, pw, 1.0f * sc, 0.25f, 0.65f, 0.90f, 0.80f);
+
+    float tx = px + 6.0f * sc, ty = py + 5.0f * sc;
+    char line[128];
+
+    float fr = 0.35f, fg = 0.95f, fb = 0.45f;
+    if (snap.ft_avg_ms > 45.0) { fr = 1.0f; fg = 0.30f; fb = 0.30f; }
+    else if (snap.ft_avg_ms > 22.0) { fr = 1.0f; fg = 0.85f; fb = 0.25f; }
+    snprintf(line, sizeof(line), "VK1.3 G:%4.1f H:%4.1f FT:%5.1fms (P95:%4.1f MAX:%5.1f)",
+             snap.guest_fps, snap.host_fps, snap.ft_avg_ms, snap.ft_p95_ms, snap.ft_max_ms);
+    vk_hud_push_text(verts, &vcnt, tx, ty, sc, fr, fg, fb, 1.0f, line);
+    ty += lh;
+
+    snprintf(line, sizeof(line), "TIME GE:%4.1fms GPU:%4.1fms TEX:%4.1fms WAIT:%4.1fms",
+             snap.ge_cpu_ms, snap.gpu_exec_ms, snap.tex_up_ms, snap.pace_wait_ms);
+    vk_hud_push_text(verts, &vcnt, tx, ty, sc, 0.85f, 0.92f, 1.0f, 1.0f, line);
+    ty += lh;
+
+    snprintf(line, sizeof(line), "DRAW %4u cmds  %6.1fk verts  BBOX:%llu/%llu",
+             snap.last_draws, (double)snap.last_verts / 1000.0,
+             (unsigned long long)snap.bbox_culled_sec, (unsigned long long)snap.bbox_tested_sec);
+    vk_hud_push_text(verts, &vcnt, tx, ty, sc, 0.92f, 0.92f, 0.92f, 1.0f, line);
+    ty += lh;
+
+    uint32_t tex_tot = snap.last_tex_hits + snap.last_tex_misses;
+    double hit_pct = tex_tot ? (100.0 * (double)snap.last_tex_hits / (double)tex_tot) : 100.0;
+    snprintf(line, sizeof(line), "TEX  HIT:%5.1f%%  MISS:%3u/f  SLOTS:%u/%u",
+             hit_pct, snap.last_tex_misses, snap.tex_slots_used, snap.tex_slots_cap);
+    vk_hud_push_text(verts, &vcnt, tx, ty, sc, 0.78f, 0.90f, 1.0f, 1.0f, line);
+    ty += lh;
+
+    float ar = 0.45f, ag = 0.95f, ab = 0.55f;
+    if (snap.aud_underruns_recent > 0) { ar = 1.0f; ag = 0.30f; ab = 0.30f; }
+    else if (snap.aud_buf_min_ms < 25.0 && snap.aud_active_chs > 0) { ar = 1.0f; ag = 0.85f; ab = 0.25f; }
+    snprintf(line, sizeof(line), "AUD  CH:%d BUF:%3.0fms UR:%llu OV:%llu GAP:%3.0fms [SEL+R1]",
+             snap.aud_active_chs, snap.aud_buf_ms,
+             (unsigned long long)snap.aud_underruns_total,
+             (unsigned long long)snap.aud_overruns_total, snap.aud_max_gap_ms);
+    vk_hud_push_text(verts, &vcnt, tx, ty, sc, ar, ag, ab, 1.0f, line);
+    ty += lh + 2.0f * sc;
+
+    float gx = tx, gw = pw - 12.0f * sc;
+    vk_hud_push_rect(verts, &vcnt, gx, ty, gw, gh, 0.02f, 0.03f, 0.05f, 0.85f);
+    float y_16 = ty + gh * (1.0f - 16.667f / 80.0f);
+    float y_33 = ty + gh * (1.0f - 33.333f / 80.0f);
+    vk_hud_push_rect(verts, &vcnt, gx, y_16, gw, 1.0f, 0.30f, 0.70f, 0.40f, 0.45f);
+    vk_hud_push_rect(verts, &vcnt, gx, y_33, gw, 1.0f, 0.85f, 0.75f, 0.25f, 0.45f);
+
+    float bw = gw / (float)MC3_TEL_HISTORY;
+    for (int i = 0; i < MC3_TEL_HISTORY; i++) {
+        int idx = (snap.ft_hist_head + i) % MC3_TEL_HISTORY;
+        float ms = snap.ft_hist_ms[idx];
+        if (ms <= 0.0f) continue;
+        float frac = ms / 80.0f;
+        if (frac > 1.0f) frac = 1.0f;
+        float bh = frac * gh;
+        if (bh < 1.0f) bh = 1.0f;
+        float br = 0.25f, bg = 0.90f, bb = 0.40f;
+        if (ms > 50.0f) { br = 0.95f; bg = 0.25f; bb = 0.25f; }
+        else if (ms > 33.5f) { br = 0.95f; bg = 0.80f; bb = 0.20f; }
+        vk_hud_push_rect(verts, &vcnt, gx + (float)i * bw, ty + gh - bh,
+                         bw > 1.2f ? (bw - 0.3f) : bw, bh, br, bg, bb, 0.90f);
+    }
+
+    if (vcnt == 0) return;
+
+    VkViewport vp = { 0.0f, 0.0f, (float)g_swap_extent.width, (float)g_swap_extent.height, 0.0f, 1.0f };
+    VkRect2D sc_r = { {0, 0}, g_swap_extent };
+    VkDeviceSize off = 0;
+    p_vkCmdSetViewport(cmd, 0, 1, &vp);
+    p_vkCmdSetScissor(cmd, 0, 1, &sc_r);
+    p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_hud_pipe);
+    p_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pl_tex1, 0, 1, &g_hud_ds, 0, NULL);
+    p_vkCmdBindVertexBuffers(cmd, 0, 1, &g_hud_vbuf, &off);
+    p_vkCmdDraw(cmd, (uint32_t)vcnt, 1, 0, 0);
 }
 
 /* ---- Staging, batching & async stage_worker (Core 3) -------------------- */
@@ -3422,6 +3642,9 @@ static void vk_shutdown(void) {
         if (g_quad_pipe_swap) p_vkDestroyPipeline(g_dev, g_quad_pipe_swap, NULL);
         if (g_quad_pipe_565)  p_vkDestroyPipeline(g_dev, g_quad_pipe_565, NULL);
         if (g_quad_pipe_rgba) p_vkDestroyPipeline(g_dev, g_quad_pipe_rgba, NULL);
+        if (g_hud_pipe)       p_vkDestroyPipeline(g_dev, g_hud_pipe, NULL);
+        if (g_hud_vbuf)       p_vkDestroyBuffer(g_dev, g_hud_vbuf, NULL);
+        if (g_hud_vbuf_mem)   p_vkFreeMemory(g_dev, g_hud_vbuf_mem, NULL);
         for (uint32_t i = 0; i < g_swap_count; i++) p_vkDestroyImageView(g_dev, g_swap_views[i], NULL);
         if (g_swapchain) p_vkDestroySwapchainKHR(g_dev, g_swapchain, NULL);
         for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; i++) {
@@ -3690,6 +3913,8 @@ static int vk_init(int w, int h) {
     g_sm_fs[VK_SH_ATEST_MT]   = vk_make_shader(vk_fs_atest_mt_spv, sizeof(vk_fs_atest_mt_spv));
     g_sm_vs_quad   = vk_make_shader(vk_vs_quad_spv, sizeof(vk_vs_quad_spv));
     g_sm_fs_quad   = vk_make_shader(vk_fs_quad_spv, sizeof(vk_fs_quad_spv));
+    g_sm_vs_hud    = vk_make_shader(vk_vs_hud_spv, sizeof(vk_vs_hud_spv));
+    g_sm_fs_hud    = vk_make_shader(vk_fs_hud_spv, sizeof(vk_fs_hud_spv));
 
     /* Load persistent Vulkan pipeline cache (eliminates 1-3s shader stutter on Mali-G31). */
     {
@@ -3717,6 +3942,7 @@ static int vk_init(int w, int h) {
     g_quad_pipe_swap = vk_create_quad_pipeline(g_swap_fmt, 0);
     g_quad_pipe_565  = vk_create_quad_pipeline(g_pp_fmt, 1);
     g_quad_pipe_rgba = vk_create_quad_pipeline(VK_FORMAT_R8G8B8A8_UNORM, 1);
+    g_hud_pipe       = vk_create_hud_pipeline(g_swap_fmt);
 
     /* Pre-warm common Mali-G31 pipelines (CPU-staged + GPU T&L unlit/lit) at init. */
     for (int sh = 0; sh < VK_SH_COUNT; sh++) {
@@ -3879,6 +4105,73 @@ static int vk_init(int w, int h) {
         p_vkResetCommandPool(g_dev, g_frames[0].cmd_pool, 0);
     }
 
+    /* Initialize Vulkan telemetry HUD (font atlas 1024x8 + persistent VBO) */
+    {
+        const char *he = getenv("MC3_HUD");
+        g_vk_hud_enabled = (he && strcmp(he, "0") == 0) ? 0 : 1;
+
+        VkSamplerCreateInfo hsi = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+        hsi.magFilter = VK_FILTER_NEAREST; hsi.minFilter = VK_FILTER_NEAREST;
+        hsi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        hsi.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        hsi.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        hsi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        p_vkCreateSampler(g_dev, &hsi, NULL, &g_hud_sampler);
+
+        vk_create_image_2d(1024, 8, VK_FORMAT_R8G8B8A8_UNORM,
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT, 1, 0,
+                           &g_hud_img, &g_hud_mem, &g_hud_view);
+        g_hud_ds = vk_alloc_tex1_ds(g_hud_view, g_hud_sampler);
+
+        uint32_t *font_rgba = (uint32_t *)g_stg_mapped;
+        memset(font_rgba, 0, 1024u * 8u * 4u);
+        for (int g = 0; g < 95; g++) {
+            for (int col = 0; col < 5; col++) {
+                uint8_t bits = mc3_hud_font_5x7[g][col];
+                int gx = g * 6 + col;
+                for (int row = 0; row < 7; row++) {
+                    if (bits & (1u << row)) font_rgba[row * 1024 + gx] = 0xFFFFFFFFu;
+                }
+            }
+        }
+        VkCommandBuffer cmd = g_frames[0].cmd;
+        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        p_vkBeginCommandBuffer(cmd, &bi);
+        vk_transition_image(cmd, g_hud_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy hreg;
+        memset(&hreg, 0, sizeof(hreg));
+        hreg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        hreg.imageSubresource.layerCount = 1;
+        hreg.imageExtent.width = 1024; hreg.imageExtent.height = 8; hreg.imageExtent.depth = 1;
+        p_vkCmdCopyBufferToImage(cmd, g_stg_buf, g_hud_img,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &hreg);
+        vk_transition_image(cmd, g_hud_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        p_vkEndCommandBuffer(cmd);
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+        p_vkQueueSubmit(g_queue, 1, &si, VK_NULL_HANDLE);
+        p_vkQueueWaitIdle(g_queue);
+        p_vkResetCommandPool(g_dev, g_frames[0].cmd_pool, 0);
+
+        VkBufferCreateInfo hbci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        hbci.size = (VkDeviceSize)VK_MAX_HUD_VERTS * sizeof(vk_hud_vert);
+        hbci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        p_vkCreateBuffer(g_dev, &hbci, NULL, &g_hud_vbuf);
+        VkMemoryRequirements hreq;
+        p_vkGetBufferMemoryRequirements(g_dev, g_hud_vbuf, &hreq);
+        VkMemoryAllocateInfo hmai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        hmai.allocationSize = hreq.size;
+        hmai.memoryTypeIndex = vk_find_mem_type(hreq.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        p_vkAllocateMemory(g_dev, &hmai, NULL, &g_hud_vbuf_mem);
+        p_vkBindBufferMemory(g_dev, g_hud_vbuf, g_hud_vbuf_mem, 0);
+        p_vkMapMemory(g_dev, g_hud_vbuf_mem, 0, hbci.size, 0, &g_hud_vbuf_mapped);
+    }
+
     /* Open first gamepad/joystick & shared SDL audio mixer */
     mc3_audio_init_sdl();
     int nj = SDL_NumJoysticks();
@@ -3959,6 +4252,9 @@ void vulkan_present_loop(void) {
                 case SDLK_d:         kbd_steer_right = (ev.type == SDL_KEYDOWN); break;
                 case SDLK_RETURN:    mask = 0x0008; break;
                 case SDLK_SPACE:     mask = 0x0001; break;
+                case SDLK_F3:
+                    if (ev.type == SDL_KEYDOWN) g_vk_hud_enabled = !g_vk_hud_enabled;
+                    break;
                 case SDLK_ESCAPE:
                     if (ev.type == SDL_KEYDOWN) { psp_exit_requested_set(1); return; }
                     break;
@@ -4027,6 +4323,13 @@ void vulkan_present_loop(void) {
         if (ly < 0) ly = 0; if (ly > 255) ly = 255;
 
         uint32_t all_buttons = kbd_buttons | pad_buttons;
+        {
+            /* Toggle HUD on R36S with SELECT + R1 (edge-triggered) */
+            static int prev_hud_combo = 0;
+            int hud_combo = ((pad_buttons & 0x0201u) == 0x0201u);
+            if (hud_combo && !prev_hud_combo) g_vk_hud_enabled = !g_vk_hud_enabled;
+            prev_hud_combo = hud_combo;
+        }
         if (getenv("MC3_AUTO_CROSS")) {
             static uint32_t auto_tick = 0;
             auto_tick++;
@@ -4143,6 +4446,7 @@ void vulkan_present_loop(void) {
         p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_quad_pipe_swap);
         p_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pl_tex1, 0, 1, &cur_present_ds, 0, NULL);
         p_vkCmdDraw(cmd, 3, 1, 0, 0);
+        vk_render_hud(cmd);
         p_vkCmdEndRendering(cmd);
 
         /* Optional PPM screenshot dump */

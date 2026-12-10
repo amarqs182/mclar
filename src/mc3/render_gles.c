@@ -5236,7 +5236,7 @@ typedef struct {
     float u, v;
 } hud_vert;
 
-static const uint8_t HUD_FONT_5X7[95][5] = {
+const uint8_t mc3_hud_font_5x7[95][5] = {
     {0x00,0x00,0x00,0x00,0x00}, /* ' ' */
     {0x00,0x00,0x5F,0x00,0x00}, /* '!' */
     {0x00,0x07,0x00,0x07,0x00}, /* '"' */
@@ -5375,7 +5375,7 @@ static void init_hud(void) {
     memset(font_rgba, 0, sizeof(font_rgba));
     for (int g = 0; g < 95; g++) {
         for (int col = 0; col < 5; col++) {
-            uint8_t bits = HUD_FONT_5X7[g][col];
+            uint8_t bits = mc3_hud_font_5x7[g][col];
             int gx = g * 6 + col;
             for (int row = 0; row < 7; row++) {
                 if (bits & (1u << row)) {

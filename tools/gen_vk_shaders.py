@@ -502,6 +502,37 @@ void main() {
 }
 """,
     ),
+    "vk_vs_hud": (
+        "vert",
+        """#version 450
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec4 a_col;
+layout(location = 2) in vec2 a_uv;
+
+layout(location = 0) out vec4 v_col;
+layout(location = 1) out vec2 v_uv;
+
+void main() {
+    gl_Position = vec4(a_pos.x, -a_pos.y, 0.0, 1.0);
+    v_col = a_col;
+    v_uv = a_uv;
+}
+""",
+    ),
+    "vk_fs_hud": (
+        "frag",
+        """#version 450
+precision mediump float;
+layout(location = 0) in vec4 v_col;
+layout(location = 1) in vec2 v_uv;
+layout(set = 0, binding = 0) uniform sampler2D u_tex;
+layout(location = 0) out vec4 frag_color;
+void main() {
+    if (v_uv.x < 0.0) frag_color = v_col;
+    else frag_color = vec4(v_col.rgb, v_col.a * texture(u_tex, v_uv).a);
+}
+""",
+    ),
 }
 
 def main():
