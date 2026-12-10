@@ -187,7 +187,7 @@ static inline uint32_t fnv1a_32(const uint8_t *data, uint32_t len) {
 
 /* ---- constants & shared staging types ----------------------------------- */
 
-#define VK_MAX_FRAMES_IN_FLIGHT 2
+#define VK_MAX_FRAMES_IN_FLIGHT 1
 #define VK_MAX_SWAP_IMAGES      6
 #define VK_MT_MAX               14
 #define VK_FBO_SLOTS            8
@@ -2478,7 +2478,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 /* If fast_pp_en and this is the main FBO, we never switch back to it
                  * for depth readback, so discard depth on store when no later target switches
                  * back — safe to discard depth whenever fast_pp_en && !cur_fbo->is_pp! */
-                int discard_z = (fast_pp_en && !cur_fbo->is_pp && skip_154_this_frame);
+                int discard_z = 0;
                 vk_begin_fbo_pass(cmd, cur_fbo, do_clr_c, clr_rgba, do_clr_d, clr_z, do_clr_s, discard_z);
                 in_pass = 1;
                 p_vkCmdBindVertexBuffers(cmd, 0, 1, &fr->vbuf, &vb_off);
