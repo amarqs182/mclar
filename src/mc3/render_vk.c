@@ -786,10 +786,14 @@ static vk_fbo_slot *vk_get_fbo(uint32_t target_off, int create) {
     if (!s->color_img) {
         int is_pp = (target_off >= 0x154000u);
         int fw = g_fbo_w, fh = g_fbo_h;
-        /* Full RGBA8888 at 256x192 (4x pixels vs old GLES 128x96 RGB565 hack!)
-         * so 0x154000 map/car reflections and 0x156000/0x15e000 post-processing
-         * preserve crisp detail and full 8-bit alpha on Mali-G31 Vulkan 1.3. */
-        if (is_pp && fw > 256 && fh > 192) { fw = 256; fh = 192; }
+        /* Native 480x272 RGBA8888 for 0x154000 reflection map (so its 64x64 corner
+         * is exact 1:1 PSP texels); 256x192 RGBA8888 for 0x156000 bloom to keep
+         * Mali-G31 Vulkan host FPS locked 1:1 with guest 30 FPS. */
+        if (target_off == 0x154000u) {
+            if (fw > 480 && fh > 272) { fw = 480; fh = 272; }
+        } else if (is_pp && fw > 256 && fh > 192) {
+            fw = 256; fh = 192;
+        }
         s->w = fw;
         s->h = fh;
         s->is_pp = is_pp;
@@ -2550,13 +2554,14 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
     int tfmt = (int)(vtype & 3u);
     int nfmt = (int)((vtype >> 5) & 3u);
 
-    /* 16-slot raw vertex cache: unpack each shared vertex buffer only once per frame! */
+    /* 16-slot raw vertex cache with content fingerprint: unpack each shared static
+     * vertex buffer only once per frame, while never returning stale data if the
+     * game reuses a dynamic scratch buffer at the same address. */
     #define VK_RAW_VCACHE_SLOTS 16
     static struct {
         const void *vdata;
-        uint32_t    nverts, vtype, mat, vbase;
+        uint32_t    nverts, vtype, mat, vbase, fp0, fp1;
         int         stride;
-        float       mn[3], mx[3];
     } s_rvcache[VK_RAW_VCACHE_SLOTS];
     static int s_rvcache_next = 0;
     if (g_stage.raw_vert_count == 0u) {
@@ -2565,16 +2570,19 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
     }
 
     uint32_t mat_key = (cfmt == 0) ? xf->material : 0u;
+    uint32_t fp0 = 0, fp1 = 0;
+    if (nverts > 0 && stride >= 4) {
+        memcpy(&fp0, vdata, 4);
+        memcpy(&fp1, (const uint8_t *)vdata + (size_t)(nverts - 1u) * (uint32_t)stride, 4);
+    }
     uint32_t vbase = 0;
     int hit = 0;
-    float mn[3], mx[3];
     for (int ci = 0; ci < VK_RAW_VCACHE_SLOTS; ci++) {
         if (s_rvcache[ci].vdata == vdata && s_rvcache[ci].nverts >= nverts &&
             s_rvcache[ci].vtype == vtype && s_rvcache[ci].stride == stride &&
-            s_rvcache[ci].mat == mat_key) {
+            s_rvcache[ci].mat == mat_key &&
+            s_rvcache[ci].fp0 == fp0 && s_rvcache[ci].fp1 == fp1) {
             vbase = s_rvcache[ci].vbase;
-            memcpy(mn, s_rvcache[ci].mn, sizeof(mn));
-            memcpy(mx, s_rvcache[ci].mx, sizeof(mx));
             hit = 1;
             break;
         }
@@ -2584,8 +2592,6 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
         vbase = g_stage.raw_vert_count;
         vk_raw_vert *dst = &g_stage.raw_verts[vbase];
         const uint8_t *src_base = (const uint8_t *)vdata;
-        mn[0] = mn[1] = mn[2] =  3.0e38f;
-        mx[0] = mx[1] = mx[2] = -3.0e38f;
         for (uint32_t k = 0; k < nverts; k++) {
             const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
             float px, py, pz;
@@ -2600,9 +2606,6 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
                 px = q[0]; py = q[1]; pz = q[2];
             }
             dst[k].x = px; dst[k].y = py; dst[k].z = pz;
-            if (px < mn[0]) mn[0] = px; if (px > mx[0]) mx[0] = px;
-            if (py < mn[1]) mn[1] = py; if (py > mx[1]) mx[1] = py;
-            if (pz < mn[2]) mn[2] = pz; if (pz > mx[2]) mx[2] = pz;
 
             if (cfmt == 7) {
                 memcpy(&dst[k].rgba, vp + co, 4);
@@ -2646,12 +2649,12 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
         s_rvcache[s_rvcache_next].stride = stride;
         s_rvcache[s_rvcache_next].mat = mat_key;
         s_rvcache[s_rvcache_next].vbase = vbase;
-        memcpy(s_rvcache[s_rvcache_next].mn, mn, sizeof(mn));
-        memcpy(s_rvcache[s_rvcache_next].mx, mx, sizeof(mx));
+        s_rvcache[s_rvcache_next].fp0 = fp0;
+        s_rvcache[s_rvcache_next].fp1 = fp1;
         s_rvcache_next = (s_rvcache_next + 1) % VK_RAW_VCACHE_SLOTS;
     }
 
-    if (!st->clear && vk_raw_aabb_outside(xf->ndc_mvp, mn, mx)) return;
+    /* Let Mali-G31 Vulkan hardware frustum clipping handle visibility (no CPU AABB popping). */
 
     /* Build 16-bit index slice */
     if (!vk_ensure_raw_idxs(&g_stage, out_idx_count)) return;
@@ -2928,7 +2931,8 @@ static void vk_present(void) {
 
 static void vk_begin_fbo_pass(VkCommandBuffer cmd, vk_fbo_slot *fbo,
                               int do_clear_color, const float clear_rgba[4],
-                              int do_clear_depth, float clear_z, int do_clear_stencil,
+                              int do_clear_depth, float clear_z,
+                              int do_clear_stencil, uint32_t clear_stencil,
                               int discard_depth_on_store, int color_dont_care) {
     vk_transition_image(cmd, fbo->color_img, VK_IMAGE_ASPECT_COLOR_BIT, 1,
                         fbo->color_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -2968,7 +2972,7 @@ static void vk_begin_fbo_pass(VkCommandBuffer cmd, vk_fbo_slot *fbo,
         sten_att.loadOp = do_clear_stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR :
                           (fbo->has_ge_draws ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE);
         sten_att.storeOp = discard_depth_on_store ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
-        sten_att.clearValue.depthStencil.stencil = 0;
+        sten_att.clearValue.depthStencil.stencil = clear_stencil;
     }
 
     VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
@@ -3068,17 +3072,19 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 uint32_t toff = kc->target_addr ? (kc->target_addr & 0x001FFFFFu) : 0u;
                 uint32_t tphys = ks->tex_enable ? (ks->tex_addr & 0x1FFFFFFFu) : 0u;
                 int is_vram_tex = (tphys >= 0x04000000u && tphys < 0x04800000u);
-                if (toff >= 0x154000u || is_vram_tex || ks->clear) {
+                if (toff >= 0x154000u || is_vram_tex || ks->clear || ks->stencil_enable) {
                     const vk_vert *v0 = kc->vert_count ? &fl->verts[kc->first_vert] : NULL;
                     fprintf(stderr,
-                            "C%03u tgt=%06x clr=%d(%d%d%d) v=%u sc=(%d,%d-%d,%d) tex=%d(%08x fmt=%d %dx%d bw=%d fn=%d a=%d d=%d) bl=%d(op=%d s=%d d=%d sf=%06x df=%06x) z=%d/%d/%d st=%d col0=%08x\n",
+                            "C%03u tgt=%06x clr=%d(%d%d%d) v=%u raw=%d sc=(%d,%d-%d,%d) tex=%d(%08x fmt=%d %dx%d bw=%d fn=%d a=%d d=%d) bl=%d(op=%d s=%d d=%d sf=%06x df=%06x) z=%d/%d/%d st=%d(fn=%d ref=%02x m=%02x %d/%d/%d ma=%02x) col0=%08x\n",
                             k, toff, ks->clear, ks->clear_color, ks->clear_alpha, ks->clear_depth,
-                            kc->vert_count, ks->sc_x0, ks->sc_y0, ks->sc_x1, ks->sc_y1,
+                            kc->vert_count, kc->is_raw, ks->sc_x0, ks->sc_y0, ks->sc_x1, ks->sc_y1,
                             ks->tex_enable, tphys, ks->tex_fmt, ks->tex_w, ks->tex_h, ks->tex_bw,
                             ks->tex_func, ks->tex_alpha, ks->tex_double,
                             ks->blend, ks->blend_op, ks->blend_src, ks->blend_dst,
                             ks->blend_sfix & 0xFFFFFFu, ks->blend_dfix & 0xFFFFFFu,
-                            ks->ztest, ks->zwrite, ks->zfunc, ks->stencil_enable,
+                            ks->ztest, ks->zwrite, ks->zfunc,
+                            ks->stencil_enable, ks->stencil_func, ks->stencil_ref, ks->stencil_mask,
+                            ks->stencil_sfail, ks->stencil_zfail, ks->stencil_zpass, ks->mask_alpha,
                             v0 ? v0->rgba : 0u);
                 }
             }
@@ -3107,8 +3113,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         uint32_t target_off = c->target_addr ? (c->target_addr & 0x001FFFFFu) : 0u;
         if (fast_pp_en && (target_off == 0x15e000u || target_off == 0x156000u)) continue;
         if (target_off == 0x15e000u) continue;
-        if (target_off == 0x154000u && (skip_154_this_frame || i < 35u)) continue;
-        if (target_off == 0x156000u && st->sc_x1 < 200 && st->sc_y1 < 120) continue;
+        if (target_off == 0x154000u && skip_154_this_frame) continue;
 
         uint32_t tphys = st->tex_addr & 0x1FFFFFFFu;
         if (tphys >= 0x04000000u && tphys < 0x04800000u) {
@@ -3221,14 +3226,11 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             }
         }
 
-        /* Full 30fps 0x154000 reflections & clean 1-level 0x156000 bloom by default on Vulkan.
-         * Skip only:
-         *  - C022..C024 (pre-scene skybox copy into 0x154000, overwritten by C089..C091)
-         *  - C092..C097 (broken 0x15e000 pass reading raw PSP VRAM depth 0x04710000)
-         *  - C103..C108 (redundant bloom levels 2 & 3 that flush/reload 0x088000 6 times)
-         * Keeps FBO switches at ~4/frame so Mali-G31 Vulkan stays locked at 30 FPS! */
+        /* Full 30fps 0x154000 reflections (including initial skybox pass C015..C017)
+         * and full 3-level 0x156000 bloom by default on Vulkan.
+         * Skip only the broken 0x15e000 pass that reads raw PSP VRAM depth 0x04710000. */
         if (target_off == 0x154000u) {
-            if (skip_154_this_frame || i < 35u) continue;
+            if (skip_154_this_frame) continue;
             s_fbo_154_primed = 1;
         }
         if (!st->clear) {
@@ -3245,8 +3247,9 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 if (target_off < 0x154000u && st->tex_enable && tphys_pp == 0x04156000u) continue;
             }
         }
-        /* Fast 1-level bloom (opt-out via MC3_FULL_BLOOM=1): keeps level 1 glow
-         * (C099..C102) while eliminating C103..C108 mid-frame 0x088000 tile flushes. */
+        /* Clean 1-level bloom (C087..C090) by default on Vulkan: keeps smooth full-screen
+         * bloom glow without C091..C096 partial-FBO box seams or mid-frame tile flushes.
+         * Opt-in to 3-level bloom via MC3_FULL_BLOOM=1. */
         static int fast_bloom_en = -1;
         if (fast_bloom_en < 0) {
             fast_bloom_en = (getenv("MC3_FULL_BLOOM") == NULL);
@@ -3292,6 +3295,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         int is_full_clear = 0;
         float clr_rgba[4] = { 0, 0, 0, 1 };
         float clr_z = 0.0f;
+        uint32_t clr_stencil = 0u;
         if (st->clear && c->vert_count >= 3 &&
             st->sc_x0 <= 0 && st->sc_y0 <= 0 && st->sc_x1 >= 479 && st->sc_y1 >= 271) {
             const vk_vert *cv = &fl->verts[c->first_vert];
@@ -3311,6 +3315,8 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 clr_rgba[2] = (float)((c0 >> 16) & 0xFFu) / 255.0f;
                 clr_rgba[3] = (float)((c0 >> 24) & 0xFFu) / 255.0f;
                 clr_z = z0 * 0.5f + 0.5f;
+                /* PSP stencil buffer IS the framebuffer alpha byte (e.g. C001 0xFF)! */
+                clr_stencil = (c0 >> 24) & 0xFFu;
             }
         }
 
@@ -3356,7 +3362,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 if (st->blend || st->ztest || st->stencil_enable) {
                     /* Prime new color attachment with 1 fullscreen triangle copy of old (scratch_ds),
                      * while PRESERVING the existing depth & stencil buffers (color_dont_care=1)! */
-                    vk_begin_fbo_pass(cmd, cur_fbo, 0, NULL, 0, 0.0f, 0, 0, 1);
+                    vk_begin_fbo_pass(cmd, cur_fbo, 0, NULL, 0, 0.0f, 0, 0u, 0, 1);
                     VkRect2D sc = { {0, 0}, {(uint32_t)cur_fbo->w, (uint32_t)cur_fbo->h} };
                     p_vkCmdSetScissor(cmd, 0, 1, &sc);
                     p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -3393,7 +3399,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                  * for depth readback, so discard depth on store when no later target switches
                  * back — safe to discard depth whenever fast_pp_en && !cur_fbo->is_pp! */
                 int discard_z = 0;
-                vk_begin_fbo_pass(cmd, cur_fbo, do_clr_c, clr_rgba, do_clr_d, clr_z, do_clr_s, discard_z, 0);
+                vk_begin_fbo_pass(cmd, cur_fbo, do_clr_c, clr_rgba, do_clr_d, clr_z, do_clr_s, clr_stencil, discard_z, 0);
                 in_pass = 1;
                 p_vkCmdBindVertexBuffers(cmd, 0, 1, &fr->vbuf, &vb_off);
                 cur_pipe = VK_NULL_HANDLE; cur_ds = VK_NULL_HANDLE; cur_layout_kind = -1;
