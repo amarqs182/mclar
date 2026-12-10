@@ -3883,9 +3883,18 @@ static int vk_init(int w, int h) {
     mc3_audio_init_sdl();
     int nj = SDL_NumJoysticks();
     for (int i = 0; i < nj; i++) {
-        if (SDL_IsGameController(i)) { g_gamepad = SDL_GameControllerOpen(i); if (g_gamepad) break; }
+        if (SDL_IsGameController(i)) {
+            g_gamepad = SDL_GameControllerOpen(i);
+            if (g_gamepad) {
+                fprintf(stderr, "vk: opened game controller: %s\n", SDL_GameControllerName(g_gamepad));
+                break;
+            }
+        }
     }
-    if (!g_gamepad && nj > 0) g_joystick = SDL_JoystickOpen(0);
+    if (!g_gamepad && nj > 0) {
+        g_joystick = SDL_JoystickOpen(0);
+        if (g_joystick) fprintf(stderr, "vk: opened joystick: %s\n", SDL_JoystickName(g_joystick));
+    }
 
     /* Launch async stage_worker on Core 3 */
     if (!getenv("MC3_NO_STAGE_THREAD")) {
@@ -3906,6 +3915,18 @@ static int vk_init(int w, int h) {
 }
 
 /* ---- Main-thread presentation & SDL2 event loop ------------------------- */
+
+static int vk_scale_axis(int raw) {
+    const int dz = 2048; /* ~6% deadzone with smooth linear rescaling */
+    if (raw > -dz && raw < dz) return 128;
+    int sign = (raw < 0) ? -1 : 1;
+    int mag = (raw < 0) ? -raw : raw;
+    if (mag > 32767) mag = 32767;
+    int scaled = ((mag - dz) * 127) / (32767 - dz);
+    int v = 128 + sign * scaled;
+    if (v < 0) v = 0; else if (v > 255) v = 255;
+    return v;
+}
 
 void vulkan_present_loop(void) {
     if (!g_window || !g_dev) return;
@@ -3968,26 +3989,37 @@ void vulkan_present_loop(void) {
             if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_BACK))          pad_buttons |= 0x0001;
             int ax = SDL_GameControllerGetAxis(g_gamepad, SDL_CONTROLLER_AXIS_LEFTX);
             int ay = SDL_GameControllerGetAxis(g_gamepad, SDL_CONTROLLER_AXIS_LEFTY);
-            if (ax < -4000 || ax > 4000) lx = 128 + (ax * 127) / 32767;
-            if (ay < -4000 || ay > 4000) ly = 128 + (ay * 127) / 32767;
+            lx = vk_scale_axis(ax);
+            ly = vk_scale_axis(ay);
             if (SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_START) &&
                 SDL_GameControllerGetButton(g_gamepad, SDL_CONTROLLER_BUTTON_BACK)) {
                 psp_exit_requested_set(1); return;
             }
         } else if (g_joystick) {
-            if (SDL_JoystickGetButton(g_joystick, 0)) pad_buttons |= 0x4000;
-            if (SDL_JoystickGetButton(g_joystick, 1)) pad_buttons |= 0x2000;
-            if (SDL_JoystickGetButton(g_joystick, 2)) pad_buttons |= 0x8000;
-            if (SDL_JoystickGetButton(g_joystick, 3)) pad_buttons |= 0x1000;
-            if (SDL_JoystickGetButton(g_joystick, 4)) pad_buttons |= 0x0100;
-            if (SDL_JoystickGetButton(g_joystick, 5)) pad_buttons |= 0x0200;
-            if (SDL_JoystickGetButton(g_joystick, 8)) pad_buttons |= 0x0001;
-            if (SDL_JoystickGetButton(g_joystick, 9)) pad_buttons |= 0x0008;
+            if (SDL_JoystickGetButton(g_joystick, 1)) pad_buttons |= 0x4000; /* A / Cross */
+            if (SDL_JoystickGetButton(g_joystick, 0)) pad_buttons |= 0x2000; /* B / Circle */
+            if (SDL_JoystickGetButton(g_joystick, 2)) pad_buttons |= 0x8000; /* X / Square */
+            if (SDL_JoystickGetButton(g_joystick, 3)) pad_buttons |= 0x1000; /* Y / Triangle */
+            if (SDL_JoystickGetButton(g_joystick, 4)) pad_buttons |= 0x0100; /* L1 */
+            if (SDL_JoystickGetButton(g_joystick, 5)) pad_buttons |= 0x0200; /* R1 */
+            if (SDL_JoystickGetButton(g_joystick, 8)) pad_buttons |= 0x0001; /* SELECT */
+            if (SDL_JoystickGetButton(g_joystick, 9)) pad_buttons |= 0x0008; /* START */
+            if (SDL_JoystickGetButton(g_joystick, 13)) pad_buttons |= 0x0010; /* DPAD UP */
+            if (SDL_JoystickGetButton(g_joystick, 14)) pad_buttons |= 0x0040; /* DPAD DOWN */
+            if (SDL_JoystickGetButton(g_joystick, 15)) pad_buttons |= 0x0080; /* DPAD LEFT */
+            if (SDL_JoystickGetButton(g_joystick, 16)) pad_buttons |= 0x0020; /* DPAD RIGHT */
             Uint8 hat = SDL_JoystickGetHat(g_joystick, 0);
             if (hat & SDL_HAT_UP)    pad_buttons |= 0x0010;
             if (hat & SDL_HAT_RIGHT) pad_buttons |= 0x0020;
             if (hat & SDL_HAT_DOWN)  pad_buttons |= 0x0040;
             if (hat & SDL_HAT_LEFT)  pad_buttons |= 0x0080;
+            if (SDL_JoystickNumAxes(g_joystick) >= 2) {
+                lx = vk_scale_axis(SDL_JoystickGetAxis(g_joystick, 0));
+                ly = vk_scale_axis(SDL_JoystickGetAxis(g_joystick, 1));
+            }
+            if ((pad_buttons & 0x0009u) == 0x0009u) {
+                psp_exit_requested_set(1); return;
+            }
         }
         if (kbd_steer_left && !kbd_steer_right) lx = 0;
         else if (kbd_steer_right && !kbd_steer_left) lx = 255;
