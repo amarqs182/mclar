@@ -40,6 +40,7 @@ typedef struct {
     double   aud_buf_ms;
     double   aud_buf_min_ms;
     double   aud_max_gap_ms;
+    double   aud_cb_gap_ms;
     uint64_t aud_underruns_total;
     uint64_t aud_underruns_recent;
     uint64_t aud_overruns_total;

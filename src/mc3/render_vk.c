@@ -1471,10 +1471,10 @@ static void vk_render_hud(VkCommandBuffer cmd) {
     float ar = 0.45f, ag = 0.95f, ab = 0.55f;
     if (snap.aud_underruns_recent > 0) { ar = 1.0f; ag = 0.30f; ab = 0.30f; }
     else if (snap.aud_buf_min_ms < 25.0 && snap.aud_active_chs > 0) { ar = 1.0f; ag = 0.85f; ab = 0.25f; }
-    snprintf(line, sizeof(line), "AUD  CH:%d BUF:%3.0fms UR:%llu OV:%llu GAP:%3.0fms [SEL+R1]",
-             snap.aud_active_chs, snap.aud_buf_ms,
+    snprintf(line, sizeof(line), "AUD  CH:%d BUF:%3.0fms CB:%2.0fms UR:%llu OV:%llu [SEL+R1]",
+             snap.aud_active_chs, snap.aud_buf_ms, snap.aud_cb_gap_ms,
              (unsigned long long)snap.aud_underruns_total,
-             (unsigned long long)snap.aud_overruns_total, snap.aud_max_gap_ms);
+             (unsigned long long)snap.aud_overruns_total);
     vk_hud_push_text(verts, &vcnt, tx, ty, sc, ar, ag, ab, 1.0f, line);
     ty += lh + 2.0f * sc;
 

@@ -33,6 +33,7 @@
 #include <GLES3/gl3.h>
 
 #include <pthread.h>
+#include <sys/resource.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1421,6 +1422,13 @@ static uint32_t gles_audio_buffered_frames(int slot) {
 
 static void SDLCALL gles_audio_callback(void *userdata, Uint8 *stream, int len) {
     (void)userdata;
+#if defined(__linux__)
+    static int s_aud_prio_set = 0;
+    if (!s_aud_prio_set) {
+        s_aud_prio_set = 1;
+        setpriority(PRIO_PROCESS, 0, -10);
+    }
+#endif
     int16_t *out = (int16_t *)stream;
     int total_frames = len / 4;
     int frames = total_frames;
@@ -1451,7 +1459,7 @@ static void SDLCALL gles_audio_callback(void *userdata, Uint8 *stream, int len) 
         uint64_t avail = g_audio_streams[s].wpos - g_audio_streams[s].rpos;
         if (!g_audio_streams[s].primed) {
 #if defined(__aarch64__)
-            const uint64_t prime_frames = 4096u; /* ~93ms cushion (4x PipeWire quantum) */
+            const uint64_t prime_frames = 1024u; /* ~23ms low-latency prime (2x 512/48k PipeWire) */
 #else
             const uint64_t prime_frames = 1024u;
 #endif
@@ -1621,10 +1629,10 @@ void mc3_audio_init_sdl(void) {
         memset(&want, 0, sizeof(want));
         memset(&have, 0, sizeof(have));
 #if defined(__aarch64__)
-        /* ArchR PipeWire/rk817 runs natively at 48000 Hz / 1024 quantum (21.3ms);
-         * matching hardware rate & quantum + 93ms ring prime prevents underruns. */
+        /* ArchR PipeWire/rk817 runs cleanly at 48000 Hz / 512 quantum (10.67ms);
+         * matching 512 samples halves output latency and callback granularity. */
         want.freq = 48000;
-        want.samples = 1024;
+        want.samples = 512;
 #else
         want.freq = 44100;
         want.samples = 1024;
@@ -1673,10 +1681,10 @@ static int gles_init(int w, int h) {
         memset(&want, 0, sizeof(want));
         memset(&have, 0, sizeof(have));
 #if defined(__aarch64__)
-        /* ArchR PipeWire/rk817 runs natively at 48000 Hz / 1024 quantum (21.3ms);
-         * matching hardware rate & quantum + 93ms ring prime prevents underruns. */
+        /* ArchR PipeWire/rk817 runs cleanly at 48000 Hz / 512 quantum (10.67ms);
+         * matching 512 samples halves output latency and callback granularity. */
         want.freq = 48000;
-        want.samples = 1024;
+        want.samples = 512;
 #else
         want.freq = 44100;
         want.samples = 1024;

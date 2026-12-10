@@ -111,7 +111,9 @@ static uint64_t g_aud_underruns_sec = 0;
 static uint64_t g_aud_underruns_recent = 0;
 static uint64_t g_aud_overruns_total = 0;
 static double   g_aud_max_gap_sec = 0.0;
+static double   g_aud_cb_gap_sec_out = 0.0;
 static double   g_aud_max_gap_snap = 0.0;
+static double   g_aud_cb_gap_snap = 0.0;
 static uint64_t g_last_ur_log_us = 0;
 static uint32_t g_ur_log_burst = 0;
 static uint64_t g_last_ov_log_us = 0;
@@ -343,6 +345,7 @@ void mc3_telemetry_on_guest_frame(double ft_ms, double ge_cpu_ms, double pace_wa
         g_snap_bbox_culled_sec = g_bbox_culled_sec;
         g_aud_underruns_recent = g_aud_underruns_sec;
         g_aud_max_gap_snap = g_aud_max_gap_sec;
+        g_aud_cb_gap_snap = g_aud_cb_gap_sec_out;
 
         if (g_tel_fp) {
             uint64_t tex_tot = g_tex_hits_sec + g_tex_misses_sec;
@@ -355,7 +358,7 @@ void mc3_telemetry_on_guest_frame(double ft_ms, double ge_cpu_ms, double pace_wa
                     "[SEC] t=%.2fs gfps=%.1f hfps=%.1f ft_avg=%.1fms ft_p95=%.1fms ft_max=%.1fms "
                     "ge=%.1fms gpu=%.1fms tex=%.1fms wait=%.1fms draws=%u verts=%u "
                     "tex_hit=%.1f%% tex_miss=%llu bbox=%llu/%llu aud_ch=%d aud_buf=%.0fms "
-                    "aud_min=%.0fms ur=%llu ov=%llu hle_ur=%llu aud_gap=%.1fms rss=%.1fMiB\n",
+                    "aud_min=%.0fms ur=%llu ov=%llu hle_ur=%llu aud_gap=%.1fms(cb=%.1fms) rss=%.1fMiB\n",
                     (double)(now - g_start_us) / 1000000.0,
                     gfps, hfps, avg_ft, p95, g_ft_max_sec,
                     avg_ge, avg_gpu, avg_tex, avg_pace, avg_draws, avg_verts,
@@ -365,7 +368,7 @@ void mc3_telemetry_on_guest_frame(double ft_ms, double ge_cpu_ms, double pace_wa
                     (unsigned long long)g_aud_underruns_sec,
                     (unsigned long long)g_aud_overruns_total,
                     (unsigned long long)psp_audio_underruns_hle(),
-                    g_aud_max_gap_sec, read_rss_mib());
+                    g_aud_max_gap_sec, g_aud_cb_gap_sec_out, read_rss_mib());
             fflush(g_tel_fp);
         }
 
@@ -388,6 +391,7 @@ void mc3_telemetry_on_guest_frame(double ft_ms, double ge_cpu_ms, double pace_wa
         g_aud_underruns_sec = 0;
         g_aud_min_buf_sec = UINT32_MAX;
         g_aud_max_gap_sec = 0.0;
+        g_aud_cb_gap_sec_out = 0.0;
     }
 
     pthread_mutex_unlock(&g_tel_mtx);
@@ -495,7 +499,7 @@ static void drain_audio_cb_locked(void) {
     g_aud_min_buf_frames = g_aud_cb_min_buf_frames;
     if (g_aud_cb_min_buf_sec < g_aud_min_buf_sec) g_aud_min_buf_sec = g_aud_cb_min_buf_sec;
     g_aud_cb_min_buf_sec = UINT32_MAX;
-    if (g_aud_cb_max_gap_sec > g_aud_max_gap_sec) g_aud_max_gap_sec = g_aud_cb_max_gap_sec;
+    if (g_aud_cb_max_gap_sec > g_aud_cb_gap_sec_out) g_aud_cb_gap_sec_out = g_aud_cb_max_gap_sec;
     g_aud_cb_max_gap_sec = 0.0;
     if (g_aud_cb_ur_sec > 0) {
         g_aud_underruns_total += g_aud_cb_ur_sec;
@@ -555,6 +559,7 @@ void mc3_telemetry_get_snapshot(mc3_tel_snapshot *out) {
     out->aud_buf_ms = (double)g_aud_min_buf_frames * 1000.0 / 44100.0;
     out->aud_buf_min_ms = (g_aud_min_buf_sec == UINT32_MAX) ? 0.0 : ((double)g_aud_min_buf_sec * 1000.0 / 44100.0);
     out->aud_max_gap_ms = g_aud_max_gap_snap;
+    out->aud_cb_gap_ms = g_aud_cb_gap_snap;
     out->aud_underruns_total = g_aud_underruns_total;
     out->aud_underruns_recent = g_aud_underruns_recent;
     out->aud_overruns_total = g_aud_overruns_total;
