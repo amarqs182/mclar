@@ -23,6 +23,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <signal.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
@@ -1564,11 +1565,7 @@ static inline int vk_tri_culled_2d(const psp_vertex *a, const psp_vertex *b,
     float x0 = a->fx, x1 = b->fx, x2 = c->fx;
     float y0 = a->fy, y1 = b->fy, y2 = c->fy;
     float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-#if defined(__aarch64__)
-    const float min_area = is_2d ? 0.01f : 0.5f;
-#else
     const float min_area = 0.01f;
-#endif
     if (cull_mode) {
         if (cull_mode > 0) { if (area <= min_area) return 1; }
         else               { if (area >= -min_area) return 1; }
@@ -2089,9 +2086,12 @@ static void vk_draw_exec(int prim, const psp_vertex *v, int count, const psp_dra
     vk_stage_push_cmd(topo, first_vert, vcount, push_st, fb_addr);
 }
 
-/* Multipass car batching (4/3/2-pass runs). */
+/* Multipass car batching (opt-in via MC3_MP_BATCH=1; disabled by default on Vulkan
+ * to preserve exact original PSP draw/stencil order). */
 static void vk_stage_batch_multipass(vk_frame_list *fl) {
-    if (fl->cmd_count < 4u) return;
+    static int s_mp_en = -1;
+    if (s_mp_en < 0) s_mp_en = (getenv("MC3_MP_BATCH") != NULL);
+    if (!s_mp_en || fl->cmd_count < 4u) return;
     static vk_vert *s_mp_verts = NULL;
     static uint32_t s_mp_vcap = 0;
     uint32_t n = fl->cmd_count, write_cmd = 0, i = 0;
@@ -2994,6 +2994,9 @@ static void vk_begin_fbo_pass(VkCommandBuffer cmd, vk_fbo_slot *fbo,
     if (g_gpu_prof_en) g_gp_fbo_cnt++;
 }
 
+static volatile sig_atomic_t g_vk_sigusr1_dump = 0;
+static void vk_on_sigusr1(int sig) { (void)sig; g_vk_sigusr1_dump = 1; }
+
 static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_list *fl) {
     if (fl->cmd_count == 0) return;
 
@@ -3060,6 +3063,49 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         if (p) { s_cmd_ds = p; s_cmd_ds_cap = nc; }
     }
 
+    static int s_sigusr1_installed = 0;
+    if (!s_sigusr1_installed) {
+        s_sigusr1_installed = 1;
+        signal(SIGUSR1, vk_on_sigusr1);
+    }
+    if (g_vk_sigusr1_dump) {
+        g_vk_sigusr1_dump = 0;
+        FILE *df = fopen("/tmp/mc3_frame_dump.txt", "w");
+        if (df) {
+            fprintf(df, "=== LIVE FRAME DUMP cmds=%u verts=%u disp=0x%08x ===\n",
+                    fl->cmd_count, fl->vert_count, fl->disp_addr);
+            for (uint32_t k = 0; k < fl->cmd_count; k++) {
+                const vk_cmd *kc = &fl->cmds[k];
+                const psp_draw_state *ks = &kc->st;
+                uint32_t toff = kc->target_addr ? (kc->target_addr & 0x001FFFFFu) : 0u;
+                uint32_t tphys = ks->tex_enable ? (ks->tex_addr & 0x1FFFFFFFu) : 0u;
+                float x0 = 9.0f, x1 = -9.0f, y0 = 9.0f, y1 = -9.0f, z0 = 9.0f, z1 = -9.0f;
+                if (!kc->is_raw && kc->vert_count) {
+                    for (uint32_t j = 0; j < kc->vert_count; j++) {
+                        const vk_vert *vv = &fl->verts[kc->first_vert + j];
+                        if (vv->x < x0) x0 = vv->x; if (vv->x > x1) x1 = vv->x;
+                        if (vv->y < y0) y0 = vv->y; if (vv->y > y1) y1 = vv->y;
+                        if (vv->z < z0) z0 = vv->z; if (vv->z > z1) z1 = vv->z;
+                    }
+                }
+                const vk_vert *v0 = (!kc->is_raw && kc->vert_count) ? &fl->verts[kc->first_vert] : NULL;
+                fprintf(df,
+                        "C%03u tgt=%06x clr=%d v=%u mt=%u box=(%.2f,%.2f..%.2f,%.2f z=%.3f..%.3f) tex=%d(%08x fmt=%d %dx%d fn=%d a=%d d=%d cu=%d cv=%d) bl=%d(op=%d s=%d d=%d sf=%06x df=%06x) z=%d/%d/%d st=%d(fn=%d ref=%02x %d/%d/%d) cull=%d/%d col0=%08x\n",
+                        k, toff, ks->clear, kc->vert_count, kc->mt_count,
+                        x0, y0, x1, y1, z0, z1,
+                        ks->tex_enable, tphys, ks->tex_fmt, ks->tex_w, ks->tex_h,
+                        ks->tex_func, ks->tex_alpha, ks->tex_double, ks->tex_clamp_u, ks->tex_clamp_v,
+                        ks->blend, ks->blend_op, ks->blend_src, ks->blend_dst,
+                        ks->blend_sfix & 0xFFFFFFu, ks->blend_dfix & 0xFFFFFFu,
+                        ks->ztest, ks->zwrite, ks->zfunc,
+                        ks->stencil_enable, ks->stencil_func, ks->stencil_ref,
+                        ks->stencil_sfail, ks->stencil_zfail, ks->stencil_zpass,
+                        ks->cull_enable, ks->cull_dir,
+                        v0 ? v0->rgba : 0u);
+            }
+            fclose(df);
+        }
+    }
     static int s_dump_pp_done = 0;
     static uint32_t s_dump_pp_fr = 0;
     if (!s_dump_pp_done && getenv("MC3_DUMP_PP") && fl->cmd_count > 120u) {
