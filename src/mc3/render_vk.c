@@ -2496,11 +2496,12 @@ static void vk_stage_batch_multipass(vk_frame_list *fl) {
     fl->cmd_count = write_cmd;
 }
 
-/* Async stage_worker SPSC ring on Core 3 */
-#define VK_SW_RING_SIZE      4096u
-#define VK_SW_RING_MASK      (VK_SW_RING_SIZE - 1u)
-#define VK_SW_VERT_POOL      (256u * 1024u)
-#define VK_SW_RAW_POOL_BYTES (4u * 1024u * 1024u)
+/* Async stage_worker SPSC ring on Core 3 (CPU-staged draws only; raw GPU T&L runs
+ * in-place on Core 2 to avoid +4.5 MB/frame LPDDR3 copy traffic & keep Core 3 free
+ * for PipeWire audio + Sway Wayland compositor). */
+#define VK_SW_RING_SIZE 4096u
+#define VK_SW_RING_MASK (VK_SW_RING_SIZE - 1u)
+#define VK_SW_VERT_POOL (256u * 1024u)
 
 typedef struct {
     int            prim;
@@ -2509,32 +2510,12 @@ typedef struct {
     uint32_t       fb_addr;
     psp_draw_state st;
     uint8_t        has_clut;
-    uint8_t        is_raw;
     uint8_t        clut[1024];
-#ifdef PSP_RENDER_HAS_DRAW_RAW
-    int             stride;
-    uint32_t        vtype;
-    int             isz;
-    uint32_t        raw_voff;
-    uint32_t        raw_ioff;
-    uint32_t        raw_nverts;
-    const void     *orig_vdata;
-    psp_xform_state xf;
-#endif
 } vk_sw_job;
 
 static vk_sw_job       g_sw_ring[VK_SW_RING_SIZE];
 static psp_vertex      g_sw_vpool[VK_SW_VERT_POOL];
 static uint32_t        g_sw_vpos = 0;
-#ifdef PSP_RENDER_HAS_DRAW_RAW
-static uint8_t         g_sw_raw_pool[VK_SW_RAW_POOL_BYTES];
-static uint32_t        g_sw_raw_pos = 0;
-static void vk_draw_raw_exec(int prim, const void *vdata, const void *idata,
-                             uint32_t count, int stride, uint32_t vtype, int isz,
-                             uint32_t nverts, const void *orig_vdata,
-                             const psp_xform_state *xf, const psp_draw_state *st,
-                             uint32_t fb_addr);
-#endif
 static volatile uint32_t g_sw_head = 0, g_sw_tail = 0;
 static volatile int    g_sw_stop = 0, g_sw_sleeping = 0, g_sw_started = 0;
 static pthread_t       g_sw_tid;
@@ -2556,7 +2537,9 @@ static void *vk_stage_worker_main(void *arg) {
         sched_setaffinity(0, sizeof(cs), &cs);
     }
 #endif
-    /* Core 3 is dedicated to async staging & GPU T&L raw vertex unpacking */
+    /* Slightly lower CFS priority than vulkan_present_loop / SDLAudioP2 / Sway */
+    int nice_rc = nice(2);
+    (void)nice_rc;
     for (;;) {
         uint32_t h = __atomic_load_n(&g_sw_head, __ATOMIC_RELAXED);
         uint32_t t = __atomic_load_n(&g_sw_tail, __ATOMIC_ACQUIRE);
@@ -2588,14 +2571,6 @@ static void *vk_stage_worker_main(void *arg) {
         } else {
             j->st.clut = NULL;
         }
-#ifdef PSP_RENDER_HAS_DRAW_RAW
-        if (j->is_raw) {
-            const void *vp = &g_sw_raw_pool[j->raw_voff];
-            const void *ip = j->isz ? (const void *)&g_sw_raw_pool[j->raw_ioff] : NULL;
-            vk_draw_raw_exec(j->prim, vp, ip, (uint32_t)j->count, j->stride, j->vtype, j->isz,
-                             j->raw_nverts, j->orig_vdata, &j->xf, &j->st, j->fb_addr);
-        } else
-#endif
         vk_draw_exec(j->prim, &g_sw_vpool[j->vert_off], j->count, &j->st, j->fb_addr);
         __atomic_store_n(&g_sw_head, h + 1u, __ATOMIC_RELEASE);
     }
@@ -2658,7 +2633,6 @@ static void vk_draw(int prim, const psp_vertex *v, int count, const psp_draw_sta
 
     vk_sw_job *j = &g_sw_ring[t & VK_SW_RING_MASK];
     j->prim = prim; j->count = count; j->vert_off = voff; j->fb_addr = g_fb_addr;
-    j->is_raw = 0;
     j->st = *st;
     if (st->tex_enable && st->clut &&
         (st->tex_fmt == PSP_TPSM_T4 || st->tex_fmt == PSP_TPSM_T8 ||
@@ -2859,11 +2833,12 @@ static void vk_fill_raw_ubo(vk_raw_ubo *u, const psp_xform_state *xf, const psp_
     }
 }
 
-static void vk_draw_raw_exec(int prim, const void *vdata, const void *idata,
-                             uint32_t count, int stride, uint32_t vtype, int isz,
-                             uint32_t nverts, const void *orig_vdata,
-                             const psp_xform_state *xf, const psp_draw_state *st,
-                             uint32_t fb_addr) {
+static void vk_draw_raw(int prim, const void *vdata, const void *idata,
+                        uint32_t count, int stride, uint32_t vtype, int isz,
+                        const psp_xform_state *xf, const psp_draw_state *st) {
+    if (!vdata || count == 0 || stride <= 0 || !xf || !st) return;
+    vk_stage_worker_drain();
+
     uint8_t topo = 0;
     uint32_t out_idx_count = 0;
     switch (prim) {
@@ -2875,7 +2850,30 @@ static void vk_draw_raw_exec(int prim, const void *vdata, const void *idata,
     case PSP_PRIM_TRIANGLE_FAN:   topo = 0; out_idx_count = (count >= 3u) ? (count - 2u) * 3u : 0u; break;
     default: return;
     }
-    if (out_idx_count == 0 || nverts == 0 || nverts > 65535u) return;
+    if (out_idx_count == 0) return;
+
+    uint32_t nverts = count;
+    if (isz > 0) {
+        if (!idata) return;
+        uint32_t max_idx = 0;
+#ifdef PSP_XFORM_HAS_RAW_NVERTS
+        if (xf->raw_nverts > 0u) {
+            max_idx = xf->raw_nverts - 1u;
+        } else
+#endif
+        if (isz == 1) {
+            const uint8_t *ip = (const uint8_t *)idata;
+            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
+        } else if (isz == 2) {
+            const uint16_t *ip = (const uint16_t *)idata;
+            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
+        } else {
+            const uint32_t *ip = (const uint32_t *)idata;
+            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
+        }
+        nverts = max_idx + 1u;
+    }
+    if (nverts > 65535u) return;
 
     static uint32_t s_rv_vtype = ~0u;
     static int s_rv_to = -1, s_rv_co = -1, s_rv_no = -1, s_rv_po = -1;
@@ -2914,7 +2912,7 @@ static void vk_draw_raw_exec(int prim, const void *vdata, const void *idata,
     uint32_t vbase = 0;
     int hit = 0;
     for (int ci = 0; ci < VK_RAW_VCACHE_SLOTS; ci++) {
-        if (s_rvcache[ci].vdata == orig_vdata && s_rvcache[ci].nverts >= nverts &&
+        if (s_rvcache[ci].vdata == vdata && s_rvcache[ci].nverts >= nverts &&
             s_rvcache[ci].vtype == vtype && s_rvcache[ci].stride == stride &&
             s_rvcache[ci].mat == mat_key &&
             s_rvcache[ci].fp0 == fp0 && s_rvcache[ci].fp1 == fp1) {
@@ -3046,7 +3044,7 @@ static void vk_draw_raw_exec(int prim, const void *vdata, const void *idata,
             }
         }
         g_stage.raw_vert_count += nverts;
-        s_rvcache[s_rvcache_next].vdata = orig_vdata;
+        s_rvcache[s_rvcache_next].vdata = vdata;
         s_rvcache[s_rvcache_next].nverts = nverts;
         s_rvcache[s_rvcache_next].vtype = vtype;
         s_rvcache[s_rvcache_next].stride = stride;
@@ -3218,7 +3216,7 @@ static void vk_draw_raw_exec(int prim, const void *vdata, const void *idata,
 
     vk_cmd tmp;
     memset(&tmp, 0, sizeof(tmp));
-    tmp.target_addr = fb_addr;
+    tmp.target_addr = g_fb_addr;
     tmp.prim_topo = topo;
     tmp.vert_count = out_idx_count;
     tmp.st = new_st;
@@ -3275,103 +3273,6 @@ static void vk_draw_raw_exec(int prim, const void *vdata, const void *idata,
     }
     g_stage.cmds[g_stage.cmd_count++] = tmp;
 }
-
-static void vk_draw_raw(int prim, const void *vdata, const void *idata,
-                        uint32_t count, int stride, uint32_t vtype, int isz,
-                        const psp_xform_state *xf, const psp_draw_state *st) {
-    if (!vdata || count == 0 || stride <= 0 || !xf || !st) return;
-
-    uint32_t nverts = count;
-    if (isz > 0) {
-        if (!idata) return;
-        uint32_t max_idx = 0;
-#ifdef PSP_XFORM_HAS_RAW_NVERTS
-        if (xf->raw_nverts > 0u) {
-            max_idx = xf->raw_nverts - 1u;
-        } else
-#endif
-        if (isz == 1) {
-            const uint8_t *ip = (const uint8_t *)idata;
-            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
-        } else if (isz == 2) {
-            const uint16_t *ip = (const uint16_t *)idata;
-            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
-        } else {
-            const uint32_t *ip = (const uint32_t *)idata;
-            for (uint32_t k = 0; k < count; k++) if (ip[k] > max_idx) max_idx = ip[k];
-        }
-        nverts = max_idx + 1u;
-    }
-    if (nverts > 65535u) return;
-
-    uint32_t vbytes = nverts * (uint32_t)stride;
-    uint32_t ibytes = isz ? (count * (uint32_t)isz) : 0u;
-    uint32_t vbytes_al = (vbytes + 15u) & ~15u;
-    uint32_t ibytes_al = (ibytes + 15u) & ~15u;
-    uint32_t need = vbytes_al + ibytes_al;
-
-    if (!g_sw_started || need >= VK_SW_RAW_POOL_BYTES / 2u) {
-        vk_stage_worker_drain();
-        vk_draw_raw_exec(prim, vdata, idata, count, stride, vtype, isz, nverts, vdata, xf, st, g_fb_addr);
-        return;
-    }
-
-    uint32_t t = __atomic_load_n(&g_sw_tail, __ATOMIC_RELAXED);
-    uint32_t h = __atomic_load_n(&g_sw_head, __ATOMIC_ACQUIRE);
-    if (t - h >= VK_SW_RING_SIZE - 1u) {
-        vk_stage_worker_drain();
-        t = __atomic_load_n(&g_sw_tail, __ATOMIC_RELAXED);
-        h = __atomic_load_n(&g_sw_head, __ATOMIC_ACQUIRE);
-    }
-    if (g_sw_raw_pos + need > VK_SW_RAW_POOL_BYTES) {
-        vk_stage_worker_drain();
-        g_sw_raw_pos = 0;
-        t = __atomic_load_n(&g_sw_tail, __ATOMIC_RELAXED);
-        h = __atomic_load_n(&g_sw_head, __ATOMIC_ACQUIRE);
-    }
-    uint32_t voff = g_sw_raw_pos;
-    memcpy(&g_sw_raw_pool[voff], vdata, vbytes);
-    uint32_t ioff = voff + vbytes_al;
-    if (ibytes) memcpy(&g_sw_raw_pool[ioff], idata, ibytes);
-    g_sw_raw_pos = ioff + ibytes_al;
-
-    vk_sw_job *j = &g_sw_ring[t & VK_SW_RING_MASK];
-    j->prim = prim;
-    j->count = (int)count;
-    j->fb_addr = g_fb_addr;
-    j->is_raw = 1;
-    j->stride = stride;
-    j->vtype = vtype;
-    j->isz = isz;
-    j->raw_voff = voff;
-    j->raw_ioff = ioff;
-    j->raw_nverts = nverts;
-    j->orig_vdata = vdata;
-    j->xf = *xf;
-    j->st = *st;
-    if (st->tex_enable && st->clut &&
-        (st->tex_fmt == PSP_TPSM_T4 || st->tex_fmt == PSP_TPSM_T8 ||
-         st->tex_fmt == PSP_TPSM_T16 || st->tex_fmt == PSP_TPSM_T32) &&
-        st->clut_gen != g_sw_last_clut_gen) {
-        memcpy(j->clut, st->clut, 1024);
-        j->has_clut = 1;
-        g_sw_last_clut_gen = st->clut_gen;
-    } else {
-        j->has_clut = 0;
-    }
-
-    uint32_t nt = t + 1u;
-    if ((nt - h) <= 4u || (nt & 15u) == 0u) {
-        __atomic_store_n(&g_sw_tail, nt, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&g_sw_sleeping, __ATOMIC_SEQ_CST)) {
-            pthread_mutex_lock(&g_sw_mtx);
-            pthread_cond_signal(&g_sw_cv);
-            pthread_mutex_unlock(&g_sw_mtx);
-        }
-    } else {
-        __atomic_store_n(&g_sw_tail, nt, __ATOMIC_RELEASE);
-    }
-}
 #endif
 
 static void vk_set_target(uint32_t addr, uint32_t stride, int fmt) {
@@ -3394,9 +3295,6 @@ static void vk_swap_frame_lists(vk_frame_list *a, vk_frame_list *b) {
 static void vk_present(void) {
     vk_stage_worker_drain();
     g_sw_vpos = 0;
-#ifdef PSP_RENDER_HAS_DRAW_RAW
-    g_sw_raw_pos = 0;
-#endif
     vk_stage_batch_multipass(&g_stage);
     g_stage_tex_epoch++;
     uint32_t disp_addr = psp_display_framebuffer();
