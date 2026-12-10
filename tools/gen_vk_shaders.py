@@ -347,7 +347,7 @@ layout(location = 2) out float v_fog;
 
 void main() {
     vec4 clip = ubo.mvp * vec4(a_pos, 1.0);
-    gl_Position = vec4(clip.x, -clip.y, 0.5 * (clip.z + clip.w), clip.w);
+    gl_Position = vec4(clip.x, clip.y, 0.5 * (clip.z + clip.w), clip.w);
     v_fog = (ubo.modes.x != 0 && ubo.scales_fog.w != 0.0)
           ? clamp((dot(ubo.wv_z, vec4(a_pos, 1.0)) + ubo.scales_fog.z) * ubo.scales_fog.w, 0.0, 1.0)
           : 1.0;
@@ -420,7 +420,7 @@ layout(location = 2) out float v_fog;
 
 void main() {
     vec4 clip = ubo.mvp * vec4(a_pos, 1.0);
-    gl_Position = vec4(clip.x, -clip.y, 0.5 * (clip.z + clip.w), clip.w);
+    gl_Position = vec4(clip.x, clip.y, 0.5 * (clip.z + clip.w), clip.w);
     v_fog = (ubo.modes.x != 0 && ubo.scales_fog.w != 0.0)
           ? clamp((dot(ubo.wv_z, vec4(a_pos, 1.0)) + ubo.scales_fog.z) * ubo.scales_fog.w, 0.0, 1.0)
           : 1.0;
@@ -455,7 +455,8 @@ void main() {
     vec3 mat_d = ((cmat & 2) != 0) ? a_col.rgb : ubo.mat_diff.rgb;
     vec3 mat_s = ((cmat & 4) != 0) ? a_col.rgb : ubo.mat_spec.rgb;
     vec3 rgb = ubo.mat_emis.rgb + mat_a.rgb * ubo.lt_global_amb.rgb;
-    vec3 wp = W * (a_pos * ubo.scales_fog.x) + world_t;
+    vec3 wp = vec3(0.0);
+    bool have_wp = false;
     float spow = ubo.env_lv.w;
 
     for (int i = 0; i < 4; i++) {
@@ -463,17 +464,20 @@ void main() {
         vec3 L;
         float att = 1.0;
         if (ubo.lt_type[i] == 0) {
-            float ll = length(ubo.lt_pos[i].xyz);
-            L = (ll > 0.0) ? (ubo.lt_pos[i].xyz / ll) : vec3(0.0);
+            /* Pre-normalized on CPU in vk_fill_raw_ubo */
+            L = ubo.lt_pos[i].xyz;
         } else {
+            if (!have_wp) {
+                wp = W * (a_pos * ubo.scales_fog.x) + world_t;
+                have_wp = true;
+            }
             vec3 d = ubo.lt_pos[i].xyz - wp;
             float dist = length(d);
             L = (dist > 0.0) ? (d / dist) : vec3(0.0);
             att = 1.0 / max(1e-6, ubo.lt_att[i].x + ubo.lt_att[i].y * dist + ubo.lt_att[i].z * dist * dist);
             if (ubo.lt_type[i] == 2) {
-                float dl = length(ubo.lt_dir[i].xyz);
-                vec3 sd_v = (dl > 0.0) ? (ubo.lt_dir[i].xyz / dl) : vec3(0.0);
-                float sd = dot(-L, sd_v);
+                /* Pre-normalized on CPU in vk_fill_raw_ubo */
+                float sd = dot(-L, ubo.lt_dir[i].xyz);
                 if (sd < ubo.lt_dir[i].w) att = 0.0;
                 else att *= pow(max(sd, 0.0), ubo.lt_pos[i].w);
             }

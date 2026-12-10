@@ -1315,21 +1315,24 @@ index b8bd7f7..3b77eac 100644
      psp_ret((uint32_t)g_vblank_count);
  }
 diff --git c/src/hle/ge.c w/src/hle/ge.c
-index 09b9185..1c9bea7 100644
+index 09b9185..20e045b 100644
 --- c/src/hle/ge.c
 +++ w/src/hle/ge.c
-@@ -24,6 +24,10 @@
+@@ -24,6 +24,13 @@
   * before any pixel is trusted.
   */
  
-+#if defined(__linux__) && !defined(_GNU_SOURCE)
++#if defined(__linux__)
++#ifndef _GNU_SOURCE
 +#define _GNU_SOURCE
++#endif
++#include <unistd.h>
 +#endif
 +
  #include "psprecomp/hle.h"
  #include "psprecomp/render.h"
  
-@@ -31,6 +35,28 @@
+@@ -31,6 +38,28 @@
  #include <stdio.h>
  #include <stdlib.h>
  #include <string.h>
@@ -1358,7 +1361,7 @@ index 09b9185..1c9bea7 100644
  
  /* Display-list opcodes. Only the ones the walk needs to be correct about are
   * named; everything else is counted rather than guessed at, because a
-@@ -41,6 +67,7 @@
+@@ -41,6 +70,7 @@
  #define GE_PRIM         0x04
  #define GE_BEZIER       0x05
  #define GE_SPLINE       0x06
@@ -1366,7 +1369,7 @@ index 09b9185..1c9bea7 100644
  #define GE_JUMP         0x08
  #define GE_BJUMP        0x09
  #define GE_CALL         0x0A
-@@ -53,10 +80,15 @@
+@@ -53,10 +83,15 @@
  #define GE_OFFSET_ADDR  0x13
  #define GE_ORIGIN_ADDR  0x14
  #define GE_TME          0x1E
@@ -1382,7 +1385,7 @@ index 09b9185..1c9bea7 100644
  #define GE_ZSCALE       0x44
  #define GE_ZPOS         0x47
  #define GE_RNORM        0x51
-@@ -104,11 +136,16 @@
+@@ -104,11 +139,16 @@
  #define GE_TWRAP        0xC7
  #define GE_TFUNC        0xC9
  #define GE_TEC          0xCA
@@ -1399,7 +1402,7 @@ index 09b9185..1c9bea7 100644
  #define GE_ALPHA        0xDF
  #define GE_SFIX         0xE0
  #define GE_DFIX         0xE1
-@@ -127,7 +164,10 @@ typedef struct {
+@@ -127,7 +167,10 @@ typedef struct {
      uint32_t list;      /* current read pointer */
      uint32_t stall;     /* stop before this address; 0 means "no stall" */
      uint32_t base;      /* GE_BASE: high bits for addresses */
@@ -1410,7 +1413,7 @@ index 09b9185..1c9bea7 100644
      int      used;
      int      done;
  } ge_queue;
-@@ -149,7 +189,7 @@ static uint32_t g_material = 0xFFFFFFFFu;
+@@ -149,7 +192,7 @@ static uint32_t g_material = 0xFFFFFFFFu;
   * compared with. CMAT says which material colours the vertex colour stands in
   * for: bit 0 ambient, 1 diffuse, 2 specular. */
  static struct {
@@ -1419,7 +1422,7 @@ index 09b9185..1c9bea7 100644
      uint32_t emissive, diffuse, specular;       /* EMC, DMC, SMC */
      uint32_t ambient;                           /* ALC | ALA << 24 */
      float    spow;
-@@ -164,11 +204,23 @@ static uint32_t g_zbp, g_zbw;
+@@ -164,11 +207,23 @@ static uint32_t g_zbp, g_zbw;
   * drawing space, and the offset moves the screen's top-left within it. */
  static struct {
      float world[12], view[12], proj[16];
@@ -1444,7 +1447,7 @@ index 09b9185..1c9bea7 100644
      uint64_t behind;                    /* vertices behind the eye */
  } g_xf;
  
-@@ -184,26 +236,99 @@ static void xf_reset(void) {
+@@ -184,26 +239,99 @@ static void xf_reset(void) {
      g_xf.world[0] = g_xf.world[4] = g_xf.world[8] = 1;
      g_xf.view[0] = g_xf.view[4] = g_xf.view[8] = 1;
      g_xf.proj[0] = g_xf.proj[5] = g_xf.proj[10] = g_xf.proj[15] = 1;
@@ -1560,7 +1563,7 @@ index 09b9185..1c9bea7 100644
  }
  
  /* ---- lighting ------------------------------------------------------------ */
-@@ -218,71 +343,455 @@ static float norm3(float v[3]) {
+@@ -218,71 +346,453 @@ static float norm3(float v[3]) {
      return l;
  }
  
@@ -1924,7 +1927,6 @@ index 09b9185..1c9bea7 100644
 +            float32x4_t d2 = vfmaq_f32(vfmaq_f32(vmulq_f32(L0, L0), L1, L1), L2, L2);
 +            float32x4_t inv_d = vrsqrteq_f32(d2);
 +            inv_d = vmulq_f32(inv_d, vrsqrtsq_f32(vmulq_f32(d2, inv_d), inv_d));
-+            inv_d = vmulq_f32(inv_d, vrsqrtsq_f32(vmulq_f32(d2, inv_d), inv_d));
 +            uint32x4_t nz_d = vcgtq_f32(d2, zero);
 +            inv_d = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(inv_d), nz_d));
 +            float32x4_t d = vmulq_f32(d2, inv_d);
@@ -1936,7 +1938,6 @@ index 09b9185..1c9bea7 100644
 +            float32x4_t den = vfmaq_n_f32(vfmaq_n_f32(vdupq_n_f32(la_att[0]), d, la_att[1]), d2, la_att[2]);
 +            uint32x4_t den_pos = vcgtq_f32(den, zero);
 +            float32x4_t rden = vrecpeq_f32(den);
-+            rden = vmulq_f32(rden, vrecpsq_f32(den, rden));
 +            rden = vmulq_f32(rden, vrecpsq_f32(den, rden));
 +            att = vminq_f32(one, vbslq_f32(den_pos, rden, one));
 +
@@ -2069,7 +2070,7 @@ index 09b9185..1c9bea7 100644
  }
  
  /* Light and material commands, which come in blocks of three or four. */
-@@ -309,6 +818,7 @@ static int light_cmd(uint32_t cmd, uint32_t arg) {
+@@ -309,6 +819,7 @@ static int light_cmd(uint32_t cmd, uint32_t arg) {
      case GE_SPOW:  g_lt.spow = f24(arg); return 1;
      case GE_ALC:   g_lt.ambient = (g_lt.ambient & 0xFF000000u) | arg; return 1;
      case GE_ALA:   g_lt.ambient = (g_lt.ambient & 0x00FFFFFFu) | ((arg & 0xFF) << 24); return 1;
@@ -2077,7 +2078,7 @@ index 09b9185..1c9bea7 100644
      default:       return 0;
      }
  }
-@@ -322,11 +832,24 @@ static struct {
+@@ -322,11 +833,24 @@ static struct {
      uint64_t unknown;
      uint64_t lists;
      uint64_t finishes;
@@ -2102,7 +2103,7 @@ index 09b9185..1c9bea7 100644
      memset(g_queue, 0, sizeof g_queue);
      memset(&g_ge, 0, sizeof g_ge);
      memset(&g_ds, 0, sizeof g_ds);
-@@ -336,8 +859,10 @@ void psp_ge_reset(void) {
+@@ -336,8 +860,10 @@ void psp_ge_reset(void) {
      g_material = 0xFFFFFFFFu;
      g_ds.clut = g_clut;
      g_ds.clut_mask = 0xFF;
@@ -2113,7 +2114,7 @@ index 09b9185..1c9bea7 100644
      g_ds.tex_w = g_ds.tex_h = 1;
      g_ds.tex_alpha = 1;
      g_ds.sc_x1 = 479;
-@@ -353,11 +878,22 @@ void psp_ge_reset(void) {
+@@ -353,11 +879,22 @@ void psp_ge_reset(void) {
  
  void psp_ge_init(void) { psp_ge_reset(); }
  
@@ -2138,7 +2139,7 @@ index 09b9185..1c9bea7 100644
      fprintf(out, "    framebuffer 0x%08X stride %u, vertex type 0x%06X\n",
              g_ge.fbp, g_ge.fbw, g_ge.vtype);
      fprintf(out, "    vertices submitted: %llu\n", (unsigned long long)g_ge.vertices);
-@@ -374,7 +910,7 @@ void psp_ge_dump_stats(FILE *out) {
+@@ -374,7 +911,7 @@ void psp_ge_dump_stats(FILE *out) {
      }
      fprintf(out, "    pixels written: %llu\n", (unsigned long long)psp_render_pixels());
      if (g_xf.behind)
@@ -2147,7 +2148,7 @@ index 09b9185..1c9bea7 100644
                  (unsigned long long)g_xf.behind);
      if (psp_render_unsupported_texels())
          fprintf(out, "    %llu texels in an undecoded format (DXT), drawn magenta\n",
-@@ -382,10 +918,45 @@ void psp_ge_dump_stats(FILE *out) {
+@@ -382,10 +919,45 @@ void psp_ge_dump_stats(FILE *out) {
      if (g_unsupported)
          fprintf(out, "    %llu vertices in an unsupported format (skinned, or no position)\n",
                  (unsigned long long)g_unsupported);
@@ -2193,7 +2194,7 @@ index 09b9185..1c9bea7 100644
  
  /* ---- rasterizer ----------------------------------------------------------
   *
-@@ -415,6 +986,8 @@ uint64_t psp_ge_vertex_count(void)  { return g_ge.vertices; }
+@@ -415,6 +987,8 @@ uint64_t psp_ge_vertex_count(void)  { return g_ge.vertices; }
  #define VT_POS(v)     (((v) >> 7) & 3)
  #define VT_WEIGHT(v)  (((v) >> 9) & 3)
  #define VT_INDEX(v)   (((v) >> 11) & 3)
@@ -2202,7 +2203,7 @@ index 09b9185..1c9bea7 100644
  #define VT_THROUGH(v) (((v) >> 23) & 1)
  
  
-@@ -424,20 +997,23 @@ uint64_t psp_ge_pixels(void) { return psp_render_pixels(); }
+@@ -424,20 +998,23 @@ uint64_t psp_ge_pixels(void) { return psp_render_pixels(); }
   * a fixed order (weights, texture, colour, normal, position) and each is
   * aligned to its own size, which is what makes the stride awkward enough to be
   * worth computing rather than assuming. */
@@ -2229,7 +2230,7 @@ index 09b9185..1c9bea7 100644
      int ts = tex_sz[VT_TEX(vtype)];
      if (ts) { off = (off + ts - 1) & ~(ts - 1); *tex_off = off; off += t; if (ts > align) align = ts; }
      else *tex_off = -1;
-@@ -452,49 +1028,127 @@ static int vertex_layout(uint32_t vtype, int *tex_off, int *col_off, int *nrm_of
+@@ -452,49 +1029,127 @@ static int vertex_layout(uint32_t vtype, int *tex_off, int *col_off, int *nrm_of
      off = (off + ps - 1) & ~(ps - 1); *pos_off = off; off += p;
      if (ps > align) align = ps;
  
@@ -2378,7 +2379,7 @@ index 09b9185..1c9bea7 100644
          if (!through) {     /* normalised, scaled, then in texels */
              out->u = (out->u * g_xf.uscale + g_xf.uoff) * (float)g_ds.tex_w;
              out->v = (out->v * g_xf.vscale + g_xf.voff) * (float)g_ds.tex_h;
-@@ -502,29 +1156,1617 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
+@@ -502,29 +1157,1640 @@ static int read_vertex(uint32_t addr, uint32_t vtype, int tex_off, int col_off,
      }
  
      if (!VT_POS(vtype)) return 0;
@@ -3161,8 +3162,9 @@ index 09b9185..1c9bea7 100644
 +#if defined(__aarch64__)
 +    if (end - start >= 4 &&
 +        ((isz == 0 && tfmt == 1 && tex_off >= 0 && pfmt == 2 && col_off >= 0 && cfmt == 4 && nrm_off < 0) ||
-+         ((isz == 0 || isz == 2) && (pfmt == 1 || pfmt == 2) && (tfmt == 1 || tfmt == 2) && tex_off >= 0 &&
-+          col_off < 0 && nrm_off >= 0 && (nfmt == 1 || nfmt == 2)))) {
++         ((isz == 0 || isz == 2) && (pfmt == 1 || pfmt == 2) &&
++          (tex_off < 0 || tfmt == 1 || tfmt == 2) &&
++          nrm_off >= 0 && (nfmt == 1 || nfmt == 2)))) {
 +        const float32x4_t smc0 = vmulq_n_f32(mc0, p_scale);
 +        const float32x4_t smc1 = vmulq_n_f32(mc1, p_scale);
 +        const float32x4_t smc2 = vmulq_n_f32(mc2, p_scale);
@@ -3303,26 +3305,47 @@ index 09b9185..1c9bea7 100644
 +                    iny = (int32x4_t){ rd_s16(p0 + nrm_off + 2), rd_s16(p1 + nrm_off + 2), rd_s16(p2 + nrm_off + 2), rd_s16(p3 + nrm_off + 2) };
 +                    inz = (int32x4_t){ rd_s16(p0 + nrm_off + 4), rd_s16(p1 + nrm_off + 4), rd_s16(p2 + nrm_off + 4), rd_s16(p3 + nrm_off + 4) };
 +                }
-+                uint32x4_t iu, iv;
-+                if (tfmt == 1) {
-+                    iu = (uint32x4_t){ rd_u8(p0 + tex_off),     rd_u8(p1 + tex_off),     rd_u8(p2 + tex_off),     rd_u8(p3 + tex_off) };
-+                    iv = (uint32x4_t){ rd_u8(p0 + tex_off + 1), rd_u8(p1 + tex_off + 1), rd_u8(p2 + tex_off + 1), rd_u8(p3 + tex_off + 1) };
++                float32x4_t u4, v4;
++                if (tex_off >= 0) {
++                    uint32x4_t iu, iv;
++                    if (tfmt == 1) {
++                        iu = (uint32x4_t){ rd_u8(p0 + tex_off),     rd_u8(p1 + tex_off),     rd_u8(p2 + tex_off),     rd_u8(p3 + tex_off) };
++                        iv = (uint32x4_t){ rd_u8(p0 + tex_off + 1), rd_u8(p1 + tex_off + 1), rd_u8(p2 + tex_off + 1), rd_u8(p3 + tex_off + 1) };
++                    } else {
++                        iu = (uint32x4_t){ rd_u16(p0 + tex_off),     rd_u16(p1 + tex_off),     rd_u16(p2 + tex_off),     rd_u16(p3 + tex_off) };
++                        iv = (uint32x4_t){ rd_u16(p0 + tex_off + 2), rd_u16(p1 + tex_off + 2), rd_u16(p2 + tex_off + 2), rd_u16(p3 + tex_off + 2) };
++                    }
++                    u4 = vfmaq_n_f32(u_add4, vcvtq_f32_u32(iu), u_mul);
++                    v4 = vfmaq_n_f32(v_add4, vcvtq_f32_u32(iv), v_mul);
 +                } else {
-+                    iu = (uint32x4_t){ rd_u16(p0 + tex_off),     rd_u16(p1 + tex_off),     rd_u16(p2 + tex_off),     rd_u16(p3 + tex_off) };
-+                    iv = (uint32x4_t){ rd_u16(p0 + tex_off + 2), rd_u16(p1 + tex_off + 2), rd_u16(p2 + tex_off + 2), rd_u16(p3 + tex_off + 2) };
++                    u4 = vdupq_n_f32(0.0f);
++                    v4 = vdupq_n_f32(0.0f);
++                }
++                uint32x4_t vcol4 = mat4;
++                if (col_off >= 0) {
++                    if (cfmt == 7) {
++                        vcol4 = (uint32x4_t){ rd_u32(p0 + col_off), rd_u32(p1 + col_off), rd_u32(p2 + col_off), rd_u32(p3 + col_off) };
++                    } else {
++                        int c_sub = cfmt - 4;
++                        vcol4 = (uint32x4_t){
++                            psp_color_expand(rd_u16(p0 + col_off), c_sub),
++                            psp_color_expand(rd_u16(p1 + col_off), c_sub),
++                            psp_color_expand(rd_u16(p2 + col_off), c_sub),
++                            psp_color_expand(rd_u16(p3 + col_off), c_sub)
++                        };
++                    }
 +                }
 +                float32x4_t fpx = vcvtq_f32_s32(ipx);
 +                float32x4_t fpy = vcvtq_f32_s32(ipy);
 +                float32x4_t fpz = vcvtq_f32_s32(ipz);
 +                float32x4_t wn0, wn1, wn2;
-+                neon_norm_4v(inx, iny, inz, g_xf.world, n_scale, g_lt_prep.rnorm, 2, &wn0, &wn1, &wn2);
++                neon_norm_4v(inx, iny, inz, g_xf.world, n_scale, g_lt_prep.rnorm, 1, &wn0, &wn1, &wn2);
 +                uint32x4_t rgba4 = light_vertex_wn_4v_neon(
 +                    vmulq_n_f32(fpx, p_scale), vmulq_n_f32(fpy, p_scale), vmulq_n_f32(fpz, p_scale),
-+                    wn0, wn1, wn2, mat4);
++                    wn0, wn1, wn2, vcol4);
 +                unlit_xform_project_4v_neon(
 +                    fpx, fpy, fpz,
-+                    vfmaq_n_f32(u_add4, vcvtq_f32_u32(iu), u_mul),
-+                    vfmaq_n_f32(v_add4, vcvtq_f32_u32(iv), v_mul),
++                    u4, v4,
 +                    rgba4,
 +                    sm0, sm1, sm2, sm3, sm4, sm5, sm6, sm7, sm8, sm9, sm10, sm11, sm12, sm13, sm14, sm15,
 +                    swz0, swz1, swz2, swz3, xs, ys, zs, xp, yp, zp,
@@ -3745,7 +3768,8 @@ index 09b9185..1c9bea7 100644
 +        cpu_set_t cs;
 +        CPU_ZERO(&cs);
 +        /* Core 0 is Guest CPU (idle while waiting in psp_ge_wait_idle / ge_wait_pipelined);
-+         * Core 1 is the GPU GLES thread and must not be contended. */
++         * never pin to Core 1 or vulkan_present_loop will preempt ge_sub_worker while
++         * Core 2 spins in ge_sub_wait(). */
 +        CPU_SET(0, &cs);
 +        sched_setaffinity(0, sizeof(cs), &cs);
 +    }
@@ -3753,7 +3777,7 @@ index 09b9185..1c9bea7 100644
 +    uint32_t my_gen = 0;
 +    for (;;) {
 +        uint32_t target = my_gen + 1u;
-+        for (int spin = 0; spin < 256; spin++) {
++        for (int spin = 0; spin < 1024; spin++) {
 +            if (__atomic_load_n(&g_sub_gen, __ATOMIC_ACQUIRE) == target) goto run;
 +#if defined(__aarch64__)
 +            __asm__ volatile("yield" ::: "memory");
@@ -3840,7 +3864,7 @@ index 09b9185..1c9bea7 100644
 +    uint64_t bc = 0;
 +    int ab = 0;
 +#ifdef PSPRECOMP_REAL_THREADS
-+    if (count >= 96u && ge_sub_enabled() && __atomic_load_n(&g_guest_waiting_ge, __ATOMIC_ACQUIRE)) {
++    if (count >= 128u && ge_sub_enabled() && __atomic_load_n(&g_guest_waiting_ge, __ATOMIC_ACQUIRE)) {
 +        if (ge_prof_on()) g_gp_sub_splits++;
 +        uint32_t mid = (count >> 1) & ~3u;
 +        ge_sub_dispatch(kind, vbase, ibase, isz, mid, count, stride, vtype,
@@ -4006,7 +4030,7 @@ index 09b9185..1c9bea7 100644
  /* PSPRECOMP_TRACE_GE=<frame> logs every primitive drawn during that vblank:
   * what it is, its vertex format, and the texture state it is drawn with. */
  static int trace_frame(void) {
-@@ -533,7 +2775,62 @@ static int trace_frame(void) {
+@@ -533,7 +2799,62 @@ static int trace_frame(void) {
      return f >= 0 && (long)psp_display_vblanks() == f;
  }
  
@@ -4069,7 +4093,7 @@ index 09b9185..1c9bea7 100644
      if (trace_frame())
          fprintf(stderr, "GE prim %u x%u vtype %06X vaddr %08X tex %d fmt %d %dx%d bw %d at %08X sw %d func %d clut fmt %d blend %d atest %d clear %d z %d/%d/%d\n",
                  type, count, g_ge.vtype, g_ge.vaddr, g_ds.tex_enable, g_ds.tex_fmt, g_ds.tex_w, g_ds.tex_h,
-@@ -541,9 +2838,23 @@ static void draw_prim(uint32_t type, uint32_t count) {
+@@ -541,9 +2862,23 @@ static void draw_prim(uint32_t type, uint32_t count) {
                  g_ds.atest, g_ds.clear, g_ds.ztest, g_ds.zfunc, g_ds.zwrite);
      if (!g_ge.vaddr) { g_unsupported += count; return; }
  
@@ -4095,7 +4119,7 @@ index 09b9185..1c9bea7 100644
  
      /* Indexed: the vertices are vaddr[index[i]], with 8- or 16-bit indices.
       * Format decoding stays here rather than in each backend: the stride
-@@ -553,15 +2864,311 @@ static void draw_prim(uint32_t type, uint32_t count) {
+@@ -553,15 +2888,318 @@ static void draw_prim(uint32_t type, uint32_t count) {
      const int isz = ISZ[VT_INDEX(g_ge.vtype)];
      if (isz && !g_ge.iaddr) { g_unsupported += count; return; }
  
@@ -4122,6 +4146,13 @@ index 09b9185..1c9bea7 100644
 +                }
 +            }
 +            if (vbase) {
++                if (!g_ds.clear && count >= 24u &&
++                    ge_aabb_outside(vbase, raw_nverts, stride, (int)VT_POS(g_ge.vtype), pos_off)) {
++                    if (isz) g_ge.iaddr += count * (uint32_t)isz;
++                    else     g_ge.vaddr += count * (uint32_t)stride;
++                    if (dp_t0) { g_gp_aabb_culled++; g_ge.prof_prim_us += ge_now_us() - dp_t0; }
++                    return;
++                }
 +                static psp_xform_state g_xf_out;
 +                static float s_ndc_mvp_base[16];
 +                static int   s_last_pfmt = -1, s_last_tfmt = -1;
@@ -4269,9 +4300,9 @@ index 09b9185..1c9bea7 100644
 +            const uint8_t *vbase = (const uint8_t *)ge_mem_ptr(g_ge.vaddr, count * (uint32_t)stride);
 +            if (vbase) {
 +#if defined(__aarch64__)
-+                const uint32_t aabb_min = 8u;
++                const uint32_t aabb_min = 24u;
 +#else
-+                const uint32_t aabb_min = 12u;
++                const uint32_t aabb_min = 24u;
 +#endif
 +                if (!VT_THROUGH(g_ge.vtype) && VT_POS(g_ge.vtype) && !g_ds.clear && count >= aabb_min) {
 +                    uint64_t at0 = dp_t0 ? ge_now_us() : 0;
@@ -4323,9 +4354,9 @@ index 09b9185..1c9bea7 100644
 +                const uint8_t *vbase = (const uint8_t *)ge_mem_ptr(g_ge.vaddr, (max_idx + 1u) * (uint32_t)stride);
 +                if (vbase) {
 +#if defined(__aarch64__)
-+                    const uint32_t aabb_min = 8u;
++                    const uint32_t aabb_min = 24u;
 +#else
-+                    const uint32_t aabb_min = 12u;
++                    const uint32_t aabb_min = 24u;
 +#endif
 +                    if (!VT_THROUGH(g_ge.vtype) && VT_POS(g_ge.vtype) && !g_ds.clear && count >= aabb_min) {
 +                        uint64_t at0 = dp_t0 ? ge_now_us() : 0;
@@ -4415,7 +4446,7 @@ index 09b9185..1c9bea7 100644
      }
      /* The GE leaves its read pointer after what a primitive consumed, so the
       * next PRIM continues from there without a new VADDR (or IADDR). */
-@@ -575,7 +3182,154 @@ static void draw_prim(uint32_t type, uint32_t count) {
+@@ -575,7 +3213,154 @@ static void draw_prim(uint32_t type, uint32_t count) {
              fprintf(stderr, "  v%u (%d,%d,%.0f) rgba %08X uv %.1f %.1f texel %08X\n", k, v[k].x, v[k].y,
                      (double)v[k].z, v[k].rgba, v[k].u, v[k].v, psp_tex_fetch(&g_ds, (int)v[k].u, (int)v[k].v));
      }
@@ -4571,7 +4602,7 @@ index 09b9185..1c9bea7 100644
  }
  
  /* The framebuffer is always in eDRAM. Games send FBP relative to it, so a high
-@@ -588,28 +3342,60 @@ static uint32_t fb_vram(void) { return PSP_VRAM_BASE | (g_ge.fbp & (PSP_VRAM_SIZ
+@@ -588,28 +3373,60 @@ static uint32_t fb_vram(void) { return PSP_VRAM_BASE | (g_ge.fbp & (PSP_VRAM_SIZ
   * The budget is not paranoia: a list whose JUMP forms a cycle is a normal
   * intermediate state while the CPU is still writing, and without a bound a
   * malformed or partially-written list hangs the host with no diagnostic. */
@@ -4637,7 +4668,7 @@ index 09b9185..1c9bea7 100644
              uint32_t type  = (arg >> 16) & 7;
              uint32_t count = arg & 0xFFFF;
              g_ge.prims[type]++;
-@@ -624,25 +3410,76 @@ static void run_list(ge_queue *q) {
+@@ -624,25 +3441,76 @@ static void run_list(ge_queue *q) {
              g_ge.prims[3]++;
              break;
  
@@ -4723,7 +4754,7 @@ index 09b9185..1c9bea7 100644
              if (cmd == GE_FINISH) {
                  g_ge.finishes++;
                  if (psp_render_current() && psp_render_current()->present)
-@@ -661,8 +3498,8 @@ static void run_list(ge_queue *q) {
+@@ -661,8 +3529,8 @@ static void run_list(ge_queue *q) {
              break;
  
          case GE_BASE:        q->base = (arg & 0xFF0000) << 8; break;
@@ -4734,7 +4765,7 @@ index 09b9185..1c9bea7 100644
  
          case GE_VTYPE: g_ge.vtype = arg; break;
          case GE_FBP:
-@@ -681,23 +3518,36 @@ static void run_list(ge_queue *q) {
+@@ -681,23 +3549,36 @@ static void run_list(ge_queue *q) {
              break;
  
          case GE_WMS:   g_xf.wi = (int)(arg & 0xF); break;
@@ -4780,7 +4811,7 @@ index 09b9185..1c9bea7 100644
          case GE_ABE:   g_ds.blend = arg & 1; break;
          case GE_ATE:   g_ds.atest = arg & 1; break;
          case GE_SHADE: g_ds.gouraud = arg & 1; break;
-@@ -715,8 +3565,8 @@ static void run_list(ge_queue *q) {
+@@ -715,8 +3596,8 @@ static void run_list(ge_queue *q) {
          case GE_ZTE:    g_ds.ztest = arg & 1; break;
          case GE_ZTST:   g_ds.zfunc = (int)(arg & 7); break;
          case GE_ZMSK:   g_ds.zwrite = !(arg & 1); break;
@@ -4791,7 +4822,7 @@ index 09b9185..1c9bea7 100644
          case GE_ZBP:
          case GE_ZBW:
              if (cmd == GE_ZBP) g_zbp = arg; else g_zbw = arg;
-@@ -740,6 +3590,14 @@ static void run_list(ge_queue *q) {
+@@ -740,6 +3621,14 @@ static void run_list(ge_queue *q) {
              break;
          case GE_TMODE: g_ds.tex_swizzle = arg & 1; break;
          case GE_TPSM:  g_ds.tex_fmt = (int)(arg & 0xF); break;
@@ -4806,7 +4837,7 @@ index 09b9185..1c9bea7 100644
          case GE_TWRAP:
              g_ds.tex_clamp_u = arg & 1;
              g_ds.tex_clamp_v = (arg >> 8) & 1;
-@@ -750,6 +3608,9 @@ static void run_list(ge_queue *q) {
+@@ -750,6 +3639,9 @@ static void run_list(ge_queue *q) {
              g_ds.tex_double = (arg >> 16) & 1;
              break;
          case GE_TEC:   g_ds.tex_env = arg; break;
@@ -4816,7 +4847,7 @@ index 09b9185..1c9bea7 100644
  
          /* The CLUT is copied into the GE when CLOAD runs, so a game may
           * rewrite the memory afterwards. CBPH carries bits 24-27. */
-@@ -758,7 +3619,13 @@ static void run_list(ge_queue *q) {
+@@ -758,7 +3650,13 @@ static void run_list(ge_queue *q) {
          case GE_CLOAD: {
              uint32_t n = (arg & 0x3F) * 32u;
              if (n > sizeof g_clut) n = sizeof g_clut;
@@ -4831,7 +4862,7 @@ index 09b9185..1c9bea7 100644
              break;
          }
          case GE_CMODE:
-@@ -782,6 +3649,16 @@ static void run_list(ge_queue *q) {
+@@ -782,6 +3680,16 @@ static void run_list(ge_queue *q) {
              g_ds.atest_ref = (int)((arg >> 8) & 0xFF);
              g_ds.atest_mask = (int)((arg >> 16) & 0xFF);
              break;
@@ -4848,7 +4879,7 @@ index 09b9185..1c9bea7 100644
          case GE_ALPHA:
              g_ds.blend_src = (int)(arg & 0xF);
              g_ds.blend_dst = (int)((arg >> 4) & 0xF);
-@@ -789,12 +3666,16 @@ static void run_list(ge_queue *q) {
+@@ -789,12 +3697,16 @@ static void run_list(ge_queue *q) {
              break;
          case GE_SFIX:  g_ds.blend_sfix = arg; break;
          case GE_DFIX:  g_ds.blend_dfix = arg; break;
@@ -4868,7 +4899,7 @@ index 09b9185..1c9bea7 100644
              /* A real state command we do not decode individually. Counted --
               * and, for the first few, named. "240 commands not individually
               * decoded" hides whether the game is configuring a draw or just
-@@ -806,6 +3687,8 @@ static void run_list(ge_queue *q) {
+@@ -806,6 +3718,8 @@ static void run_list(ge_queue *q) {
              break;
          }
      }
@@ -4877,7 +4908,7 @@ index 09b9185..1c9bea7 100644
  }
  
  /* ---- the calls ----------------------------------------------------------- */
-@@ -816,11 +3699,252 @@ static ge_queue *find_queue(uint32_t id) {
+@@ -816,11 +3730,252 @@ static ge_queue *find_queue(uint32_t id) {
      return NULL;
  }
  
@@ -5133,7 +5164,7 @@ index 09b9185..1c9bea7 100644
  
      memset(q, 0, sizeof *q);
      q->id    = g_next_id++;
-@@ -829,10 +3953,20 @@ static void enqueue(int head) {
+@@ -829,10 +3984,20 @@ static void enqueue(int head) {
      q->used  = 1;
      (void)head;
  
@@ -5158,7 +5189,7 @@ index 09b9185..1c9bea7 100644
      run_list(q);
      psp_ret(q->id);
  }
-@@ -841,6 +3975,8 @@ static void hle_ListEnQueue(void)     { enqueue(0); }
+@@ -841,6 +4006,8 @@ static void hle_ListEnQueue(void)     { enqueue(0); }
  static void hle_ListEnQueueHead(void) { enqueue(1); }
  
  static void hle_ListUpdateStallAddr(void) {
@@ -5167,7 +5198,7 @@ index 09b9185..1c9bea7 100644
      uint32_t id = psp_arg(0);
      ge_queue *q = find_queue(id);
      if (!q) {
-@@ -851,16 +3987,32 @@ static void hle_ListUpdateStallAddr(void) {
+@@ -851,16 +4018,32 @@ static void hle_ListUpdateStallAddr(void) {
          return;
      }
      q->stall = psp_arg(1) & ~3u;
