@@ -831,8 +831,9 @@ static VkDescriptorSetLayout g_dsl_tex1 = VK_NULL_HANDLE;
 static VkDescriptorSetLayout g_dsl_mt   = VK_NULL_HANDLE;
 static VkDescriptorSetLayout g_dsl_ubo  = VK_NULL_HANDLE;
 static VkPipelineLayout      g_pl_tex1  = VK_NULL_HANDLE;
-static VkPipelineLayout      g_pl_mt    = VK_NULL_HANDLE;
-static VkPipelineLayout      g_pl_raw   = VK_NULL_HANDLE;
+static VkPipelineLayout      g_pl_mt     = VK_NULL_HANDLE;
+static VkPipelineLayout      g_pl_raw    = VK_NULL_HANDLE;
+static VkPipelineLayout      g_pl_raw_mt = VK_NULL_HANDLE;
 static VkDescriptorPool      g_tex1_pool = VK_NULL_HANDLE;
 static VkDescriptorPool      g_ubo_pool  = VK_NULL_HANDLE;
 
@@ -847,10 +848,12 @@ enum {
 };
 static VkShaderModule g_sm_vs_simple    = VK_NULL_HANDLE;
 static VkShaderModule g_sm_vs_mt        = VK_NULL_HANDLE;
-static VkShaderModule g_sm_vs_raw_unlit   = VK_NULL_HANDLE;
-static VkShaderModule g_sm_vs_raw_lit     = VK_NULL_HANDLE;
-static VkShaderModule g_sm_vs_raw16_unlit = VK_NULL_HANDLE;
-static VkShaderModule g_sm_vs_raw16_lit   = VK_NULL_HANDLE;
+static VkShaderModule g_sm_vs_raw_unlit      = VK_NULL_HANDLE;
+static VkShaderModule g_sm_vs_raw_lit        = VK_NULL_HANDLE;
+static VkShaderModule g_sm_vs_raw16_unlit    = VK_NULL_HANDLE;
+static VkShaderModule g_sm_vs_raw16_lit      = VK_NULL_HANDLE;
+static VkShaderModule g_sm_vs_raw16_unlit_mt = VK_NULL_HANDLE;
+static VkShaderModule g_sm_vs_raw16_lit_mt   = VK_NULL_HANDLE;
 static VkShaderModule g_sm_fs[VK_SH_COUNT];
 static VkShaderModule g_sm_vs_quad   = VK_NULL_HANDLE;
 static VkShaderModule g_sm_fs_quad   = VK_NULL_HANDLE;
@@ -1668,12 +1671,14 @@ static VkPipeline vk_get_pipeline(int sh_id, int blend_en, VkBlendOp bop,
         }
     }
 
-    int is_mt = (!raw_mode && (sh_id == VK_SH_MT || sh_id == VK_SH_ATEST_MT));
+    int is_mt = (sh_id == VK_SH_MT || sh_id == VK_SH_ATEST_MT);
+    int is_raw_mt = (raw_mode >= 3 && is_mt);
     VkPipelineShaderStageCreateInfo stages[2];
     memset(stages, 0, sizeof(stages));
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = (raw_mode == 4) ? g_sm_vs_raw16_lit :
+    stages[0].module = is_raw_mt ? ((raw_mode == 4) ? g_sm_vs_raw16_lit_mt : g_sm_vs_raw16_unlit_mt) :
+                       (raw_mode == 4) ? g_sm_vs_raw16_lit :
                        (raw_mode == 3) ? g_sm_vs_raw16_unlit :
                        (raw_mode == 2) ? g_sm_vs_raw_lit :
                        (raw_mode == 1) ? g_sm_vs_raw_unlit :
@@ -1706,13 +1711,14 @@ static VkPipeline vk_get_pipeline(int sh_id, int blend_en, VkBlendOp bop,
     VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     vi.vertexBindingDescriptionCount = 1;
     vi.pVertexBindingDescriptions = &vbind;
-    vi.vertexAttributeDescriptionCount = (raw_mode >= 3) ? 5 : 4;
-    VkVertexInputAttributeDescription vattr_raw16[5] = {
+    vi.vertexAttributeDescriptionCount = is_raw_mt ? 6 : (raw_mode >= 3) ? 5 : 4;
+    VkVertexInputAttributeDescription vattr_raw16[6] = {
         { 0, 0, VK_FORMAT_R16G16B16A16_SNORM, 0 },
         { 1, 0, VK_FORMAT_R8G8B8A8_UNORM,     8 },
         { 2, 0, VK_FORMAT_R16G16_UNORM,      12 },
         { 3, 0, VK_FORMAT_R8G8B8A8_SNORM,    16 },
         { 4, 0, VK_FORMAT_R16_UINT,           6 },
+        { 5, 0, VK_FORMAT_R8_UINT,           19 },
     };
     vi.pVertexAttributeDescriptions = (raw_mode >= 3) ? vattr_raw16 :
                                       (raw_mode >= 1) ? vattr_raw : vattr_cpu;
@@ -1789,7 +1795,7 @@ static VkPipeline vk_get_pipeline(int sh_id, int blend_en, VkBlendOp bop,
     pci.pDepthStencilState = &ds;
     pci.pColorBlendState = &cb;
     pci.pDynamicState = &dyn;
-    pci.layout = raw_mode ? g_pl_raw : (is_mt ? g_pl_mt : g_pl_tex1);
+    pci.layout = is_raw_mt ? g_pl_raw_mt : (raw_mode ? g_pl_raw : (is_mt ? g_pl_mt : g_pl_tex1));
 
     VkPipeline pipe = VK_NULL_HANDLE;
     if (p_vkCreateGraphicsPipelines(g_dev, g_vk_pcache, 1, &pci, NULL, &pipe) != VK_SUCCESS) {
@@ -3989,6 +3995,124 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
             if (rp) g_rp_cmd_us += vk_now_us() - rp_t4;
             return;
         }
+        /* 14-slot Multi-Texture + cross-matrix SSBO batching for raw16 GPU T&L!
+         * Packs tex_slot (0..13) into free vk_raw_vert16._npad (offset 19). */
+        if (is_raw16 && !hit && !st->clear &&
+            st->tex_enable && st->tex_addr && st->tex_func == 0 &&
+            (st->tex_addr & 0x1FFFFFFFu) >= 0x08000000u &&
+            prev->is_raw && prev->is_raw16 && prev->opaque_alpha == opq_a &&
+            prev->target_addr == g_fb_addr && !prev->st.clear &&
+            prev->st.tex_enable && prev->st.tex_addr && prev->st.tex_func == 0 &&
+            (prev->st.tex_addr & 0x1FFFFFFFu) >= 0x08000000u &&
+            prev->raw_lit == raw_lit && prev->prim_topo == topo &&
+            prev->raw_first_idx + prev->vert_count == first_idx &&
+            vbase >= prev->raw_vbase &&
+            (vbase - prev->raw_vbase) + nverts <= 65535u &&
+            vk_cmd_non_tex_eq(&prev->st, st)) {
+            uint32_t mt_clut_off = UINT32_MAX, mt_clut_len = 0;
+            if (has_clut) {
+                uint32_t cslot = cmd_clut_hash & 255u;
+                if (s_cdedup[cslot].gen == s_thash_gen && s_cdedup[cslot].hash == cmd_clut_hash &&
+                    s_cdedup[cslot].off == (uint16_t)clut_off && s_cdedup[cslot].hlen == (uint16_t)clut_hlen &&
+                    s_cdedup[cslot].clut_offset + 1024u <= g_stage.clut_bytes &&
+                    memcmp(g_stage.cluts + s_cdedup[cslot].clut_offset + clut_off, st->clut + clut_off,
+                           clut_hlen < 8u ? clut_hlen : 8u) == 0) {
+                    mt_clut_off = s_cdedup[cslot].clut_offset;
+                    mt_clut_len = 1024u;
+                } else {
+                    uint32_t clut_sz = 1024u;
+                    if (g_stage.clut_bytes + clut_sz > g_stage.clut_cap) {
+                        uint32_t ncap = g_stage.clut_cap ? g_stage.clut_cap * 2u : 65536u;
+                        while (ncap < g_stage.clut_bytes + clut_sz) ncap *= 2u;
+                        uint8_t *cp = (uint8_t *)realloc(g_stage.cluts, ncap);
+                        if (cp) { g_stage.cluts = cp; g_stage.clut_cap = ncap; }
+                    }
+                    if (g_stage.clut_bytes + clut_sz <= g_stage.clut_cap) {
+                        memcpy(g_stage.cluts + g_stage.clut_bytes, st->clut, clut_sz);
+                        mt_clut_off = g_stage.clut_bytes;
+                        mt_clut_len = clut_sz;
+                        s_cdedup[cslot].hash = cmd_clut_hash;
+                        s_cdedup[cslot].clut_offset = g_stage.clut_bytes;
+                        s_cdedup[cslot].off = (uint16_t)clut_off;
+                        s_cdedup[cslot].hlen = (uint16_t)clut_hlen;
+                        s_cdedup[cslot].gen = s_thash_gen;
+                        g_stage.clut_bytes += clut_sz;
+                    }
+                }
+            }
+            vk_mt_slot cs;
+            cs.tex_addr = st->tex_addr; cs.tex_w = st->tex_w; cs.tex_h = st->tex_h;
+            cs.tex_bw = st->tex_bw; cs.tex_fmt = st->tex_fmt; cs.tex_swizzle = st->tex_swizzle;
+            cs.tex_clamp_u = st->tex_clamp_u; cs.tex_clamp_v = st->tex_clamp_v;
+            cs.clut_offset = mt_clut_off; cs.clut_len = mt_clut_len;
+            cs.clut_hash = cmd_clut_hash; cs.data_hash = cmd_data_hash;
+            cs.clut_fmt = st->clut_fmt; cs.clut_shift = st->clut_shift;
+            cs.clut_mask = st->clut_mask; cs.clut_start = st->clut_start;
+            int found = -1;
+            if (prev->mt_count == 0) {
+                vk_mt_slot s0;
+                vk_fill_mt_slot(&s0, prev);
+                if (vk_mt_slot_eq(&s0, &cs)) {
+                    found = 0;
+                } else {
+                    if (g_stage.mt_count + 2u > g_stage.mt_cap) {
+                        uint32_t ncap = g_stage.mt_cap ? g_stage.mt_cap * 2u : 2048u;
+                        while (ncap < g_stage.mt_count + 2u) ncap *= 2u;
+                        vk_mt_slot *mp = (vk_mt_slot *)realloc(g_stage.mt_slots, (size_t)ncap * sizeof(*mp));
+                        if (mp) { g_stage.mt_slots = mp; g_stage.mt_cap = ncap; }
+                    }
+                    if (g_stage.mt_count + 2u <= g_stage.mt_cap && g_stage.mt_count <= 65535u) {
+                        prev->mt_start = (uint16_t)g_stage.mt_count;
+                        prev->mt_count = 2;
+                        g_stage.mt_slots[g_stage.mt_count++] = s0;
+                        g_stage.mt_slots[g_stage.mt_count++] = cs;
+                        found = 1;
+                    }
+                }
+            } else {
+                for (uint8_t s = 0; s < prev->mt_count; s++) {
+                    if (vk_mt_slot_eq(&g_stage.mt_slots[prev->mt_start + s], &cs)) { found = s; break; }
+                }
+                if (found < 0 && prev->mt_count < VK_MT_MAX &&
+                    (uint32_t)prev->mt_start + prev->mt_count == g_stage.mt_count) {
+                    if (g_stage.mt_count + 1u > g_stage.mt_cap) {
+                        uint32_t ncap = g_stage.mt_cap ? g_stage.mt_cap * 2u : 2048u;
+                        while (ncap < g_stage.mt_count + 1u) ncap *= 2u;
+                        vk_mt_slot *mp = (vk_mt_slot *)realloc(g_stage.mt_slots, (size_t)ncap * sizeof(*mp));
+                        if (mp) { g_stage.mt_slots = mp; g_stage.mt_cap = ncap; }
+                    }
+                    if (g_stage.mt_count + 1u <= g_stage.mt_cap) {
+                        found = prev->mt_count++;
+                        g_stage.mt_slots[g_stage.mt_count++] = cs;
+                    }
+                }
+            }
+            if (found >= 0) {
+                if (found > 0) {
+                    vk_raw_vert16 *dv = &g_stage.raw16_verts[vbase];
+                    int8_t ts8 = (int8_t)found;
+                    for (uint32_t k = 0; k < nverts; k++) dv[k]._npad = ts8;
+                    s_rvcache[rv_slot].gen = 0u; /* do not reuse non-zero tex_slot verts */
+                }
+                uint32_t vdelta = vbase - prev->raw_vbase;
+                if (vdelta != 0u) {
+                    uint16_t vd16 = (uint16_t)vdelta;
+                    uint32_t k = 0;
+#if defined(__aarch64__)
+                    uint16x8_t vdv = vdupq_n_u16(vd16);
+                    for (; k + 8u <= out_idx_count; k += 8u) {
+                        vst1q_u16(idst + k, vaddq_u16(vld1q_u16(idst + k), vdv));
+                    }
+#endif
+                    for (; k < out_idx_count; k++) idst[k] = (uint16_t)(idst[k] + vd16);
+                }
+                prev->vert_count += out_idx_count;
+                s_last_cmd_ds_gen = g_psp_ge_ds_gen;
+                s_last_cmd_ds_valid = 1;
+                if (rp) g_rp_cmd_us += vk_now_us() - rp_t4;
+                return;
+            }
+        }
     }
 
     if (g_stage.cmd_count >= g_stage.cmd_cap) {
@@ -4989,10 +5113,11 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             }
         }
 
-        /* Bind texture & UBO descriptor sets (invalidate on incompatible PipelineLayout switch!) */
-        int is_mt = (!c->is_raw && (sh_id == VK_SH_MT || sh_id == VK_SH_ATEST_MT));
-        int layout_kind = c->is_raw ? 2 : (is_mt ? 1 : 0);
-        VkPipelineLayout active_pl = c->is_raw ? g_pl_raw : (is_mt ? g_pl_mt : g_pl_tex1);
+        /* Bind texture & SSBO descriptor sets (invalidate on incompatible PipelineLayout switch!) */
+        int is_mt = (sh_id == VK_SH_MT || sh_id == VK_SH_ATEST_MT);
+        int is_raw_mt = (c->is_raw && is_mt);
+        int layout_kind = is_raw_mt ? 3 : (c->is_raw ? 2 : (is_mt ? 1 : 0));
+        VkPipelineLayout active_pl = is_raw_mt ? g_pl_raw_mt : (c->is_raw ? g_pl_raw : (is_mt ? g_pl_mt : g_pl_tex1));
         if (layout_kind != cur_layout_kind) {
             cur_ds = VK_NULL_HANDLE;
             cur_ubo_idx = UINT32_MAX;
@@ -5017,7 +5142,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         }
         if (c->is_raw && cur_ubo_idx == UINT32_MAX) {
             p_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                      g_pl_raw, 1, 1, &fr->ubo_ds, 0, NULL);
+                                      active_pl, 1, 1, &fr->ubo_ds, 0, NULL);
             cur_ubo_idx = 1u;
         }
 
@@ -5513,6 +5638,12 @@ static int vk_init(int w, int h) {
         plr.pushConstantRangeCount = 1; plr.pPushConstantRanges = &pcr;
         p_vkCreatePipelineLayout(g_dev, &plr, NULL, &g_pl_raw);
 
+        VkDescriptorSetLayout raw_mt_dsls[2] = { g_dsl_mt, g_dsl_ubo };
+        VkPipelineLayoutCreateInfo plrm = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+        plrm.setLayoutCount = 2; plrm.pSetLayouts = raw_mt_dsls;
+        plrm.pushConstantRangeCount = 1; plrm.pPushConstantRanges = &pcr;
+        p_vkCreatePipelineLayout(g_dev, &plrm, NULL, &g_pl_raw_mt);
+
         VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (VK_TEX_CACHE_SLOTS * 4) + 64 };
         VkDescriptorPoolCreateInfo pci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
         pci.maxSets = (VK_TEX_CACHE_SLOTS * 4) + 64;
@@ -5529,10 +5660,12 @@ static int vk_init(int w, int h) {
     /* Shader modules & quad pipelines */
     g_sm_vs_simple    = vk_make_shader(vk_vs_simple_spv, sizeof(vk_vs_simple_spv));
     g_sm_vs_mt        = vk_make_shader(vk_vs_mt_spv, sizeof(vk_vs_mt_spv));
-    g_sm_vs_raw_unlit   = vk_make_shader(vk_vs_raw_unlit_spv, sizeof(vk_vs_raw_unlit_spv));
-    g_sm_vs_raw_lit     = vk_make_shader(vk_vs_raw_lit_spv, sizeof(vk_vs_raw_lit_spv));
-    g_sm_vs_raw16_unlit = vk_make_shader(vk_vs_raw16_unlit_spv, sizeof(vk_vs_raw16_unlit_spv));
-    g_sm_vs_raw16_lit   = vk_make_shader(vk_vs_raw16_lit_spv, sizeof(vk_vs_raw16_lit_spv));
+    g_sm_vs_raw_unlit      = vk_make_shader(vk_vs_raw_unlit_spv, sizeof(vk_vs_raw_unlit_spv));
+    g_sm_vs_raw_lit        = vk_make_shader(vk_vs_raw_lit_spv, sizeof(vk_vs_raw_lit_spv));
+    g_sm_vs_raw16_unlit    = vk_make_shader(vk_vs_raw16_unlit_spv, sizeof(vk_vs_raw16_unlit_spv));
+    g_sm_vs_raw16_lit      = vk_make_shader(vk_vs_raw16_lit_spv, sizeof(vk_vs_raw16_lit_spv));
+    g_sm_vs_raw16_unlit_mt = vk_make_shader(vk_vs_raw16_unlit_mt_spv, sizeof(vk_vs_raw16_unlit_mt_spv));
+    g_sm_vs_raw16_lit_mt   = vk_make_shader(vk_vs_raw16_lit_mt_spv, sizeof(vk_vs_raw16_lit_mt_spv));
     g_sm_fs[VK_SH_NOTEX]      = vk_make_shader(vk_fs_notex_spv, sizeof(vk_fs_notex_spv));
     g_sm_fs[VK_SH_TEX1]       = vk_make_shader(vk_fs_tex1_spv, sizeof(vk_fs_tex1_spv));
     g_sm_fs[VK_SH_MT]         = vk_make_shader(vk_fs_mt_spv, sizeof(vk_fs_mt_spv));
@@ -5578,6 +5711,12 @@ static int vk_init(int w, int h) {
         vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, 0xF, 0, 0);
         if (sh != VK_SH_MT && sh != VK_SH_ATEST_MT) {
             for (int rm = 1; rm <= 4; rm++) {
+                vk_get_pipeline(sh, 0, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 0xF, 0, rm);
+                vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0xF, 0, rm);
+                vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, 0xF, 0, rm);
+            }
+        } else {
+            for (int rm = 3; rm <= 4; rm++) {
                 vk_get_pipeline(sh, 0, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 0xF, 0, rm);
                 vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0xF, 0, rm);
                 vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, 0xF, 0, rm);

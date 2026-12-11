@@ -813,6 +813,24 @@ void main() {
     ),
 }
 
+def _make_raw16_mt(src: str) -> str:
+    src = src.replace(
+        "layout(location = 4) in uint a_xidx;",
+        "layout(location = 4) in uint a_xidx;\nlayout(location = 5) in uint a_tslot;",
+    )
+    src = src.replace(
+        "layout(location = 2) out mediump float v_fog;",
+        "layout(location = 2) out mediump float v_fog;\nlayout(location = 3) flat out float v_tex_slot;",
+    )
+    src = src.replace(
+        "void main() {\n",
+        "void main() {\n    v_tex_slot = float(a_tslot);\n",
+    )
+    return src
+
+SHADERS["vk_vs_raw16_unlit_mt"] = ("vert", _make_raw16_mt(SHADERS["vk_vs_raw16_unlit"][1]))
+SHADERS["vk_vs_raw16_lit_mt"]   = ("vert", _make_raw16_mt(SHADERS["vk_vs_raw16_lit"][1]))
+
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     out_path = os.path.join(root, "src", "mc3", "vk_shaders.h")

@@ -1453,9 +1453,8 @@ static void SDLCALL gles_audio_callback(void *userdata, Uint8 *stream, int len) 
     int underrun_ch = -1;
     uint32_t underrun_avail = 0, underrun_need = (uint32_t)frames;
 
-    uint32_t step_fp = (uint32_t)(((uint64_t)44100u << 16) /
-                                  (uint64_t)(g_audio_have_freq > 0 ? g_audio_have_freq : 44100));
-    uint64_t need_in = ((uint64_t)frames * step_fp + 65535u) >> 16;
+    uint32_t base_step_fp = (uint32_t)(((uint64_t)44100u << 16) /
+                                       (uint64_t)(g_audio_have_freq > 0 ? g_audio_have_freq : 44100));
 
     pthread_mutex_lock(&g_audio_mtx);
     for (int s = 0; s < AUDIO_MAX_STREAMS; s++) {
@@ -1463,9 +1462,9 @@ static void SDLCALL gles_audio_callback(void *userdata, Uint8 *stream, int len) 
         uint64_t avail = g_audio_streams[s].wpos - g_audio_streams[s].rpos;
         if (!g_audio_streams[s].primed) {
 #if defined(__aarch64__)
-            const uint64_t prime_frames = 1024u; /* ~23ms low-latency prime (2x 512/48k PipeWire) */
+            const uint64_t prime_frames = 2560u; /* ~58ms prime headroom for 1024/48k PipeWire */
 #else
-            const uint64_t prime_frames = 1024u;
+            const uint64_t prime_frames = 2048u;
 #endif
             if (avail < prime_frames && !(avail > 0u && g_audio_streams[s].idle_cnt >= 4u)) {
                 if (++g_audio_streams[s].idle_cnt > 200u)
@@ -1474,6 +1473,16 @@ static void SDLCALL gles_audio_callback(void *userdata, Uint8 *stream, int len) 
             }
             g_audio_streams[s].primed = 1;
         }
+        /* Dynamic Audio Rate Control (DRC): smoothly stretches playback rate down to 0.78x
+         * when buffer runs low during heavy rain/city frames, eliminating audible crackles/underruns. */
+        uint32_t step_fp = base_step_fp;
+        if (avail < 3200u) {
+            uint32_t pct = 78u + (uint32_t)((22u * avail) / 3200u);
+            step_fp = (uint32_t)(((uint64_t)base_step_fp * pct) / 100u);
+        } else if (avail > 6656u) {
+            step_fp = (uint32_t)(((uint64_t)base_step_fp * 104u) / 100u);
+        }
+        uint64_t need_in = ((uint64_t)frames * step_fp + 65535u) >> 16;
         active_chs++;
         uint32_t b32 = (avail > UINT32_MAX) ? UINT32_MAX : (uint32_t)avail;
         if (b32 < min_buf) min_buf = b32;
