@@ -31,7 +31,7 @@ extern mc3_dev_cfg g_mc3_cfg;
 
 static inline void mc3_dev_cfg_defaults(mc3_dev_cfg *c) {
     c->gpu_tl         = 1;
-    c->aniso_idx      = 1; /* 2x */
+    c->aniso_idx      = 0; /* 1x (doubles Mali-G31 tex throughput; 2x/4x selectable in FN menu) */
     c->tex_en         = 1;
     c->lighting_en    = 1;
     c->shadows_en     = 1;

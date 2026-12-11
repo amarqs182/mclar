@@ -102,7 +102,7 @@ void main() {
         raw_uv.y = ((fbo_m & 4) != 0) ? clamp(raw_uv.y, 0.004, 0.996) : fract(raw_uv.y);
     }
     vec2 uv = raw_uv * pc.fbo_uv.xy + pc.fbo_uv.zw;
-    vec4 t = texture(u_tex, uv, -0.75);
+    vec4 t = texture(u_tex, uv);
     vec4 col;
     int fn = pc.flags.x;
     if (fn == 0) {
@@ -150,18 +150,18 @@ layout(location = 0) out vec4 frag_color;
 vec4 sample_mt(int s, vec2 uv) {
     if (s < 8) {
         if (s < 4) {
-            if (s < 2) return (s == 0) ? texture(u_tex[0], uv, -0.75) : texture(u_tex[1], uv, -0.75);
-            else       return (s == 2) ? texture(u_tex[2], uv, -0.75) : texture(u_tex[3], uv, -0.75);
+            if (s < 2) return (s == 0) ? texture(u_tex[0], uv) : texture(u_tex[1], uv);
+            else       return (s == 2) ? texture(u_tex[2], uv) : texture(u_tex[3], uv);
         } else {
-            if (s < 6) return (s == 4) ? texture(u_tex[4], uv, -0.75) : texture(u_tex[5], uv, -0.75);
-            else       return (s == 6) ? texture(u_tex[6], uv, -0.75) : texture(u_tex[7], uv, -0.75);
+            if (s < 6) return (s == 4) ? texture(u_tex[4], uv) : texture(u_tex[5], uv);
+            else       return (s == 6) ? texture(u_tex[6], uv) : texture(u_tex[7], uv);
         }
     } else {
         if (s < 12) {
-            if (s < 10) return (s == 8) ? texture(u_tex[8], uv, -0.75) : texture(u_tex[9], uv, -0.75);
-            else        return (s == 10) ? texture(u_tex[10], uv, -0.75) : texture(u_tex[11], uv, -0.75);
+            if (s < 10) return (s == 8) ? texture(u_tex[8], uv) : texture(u_tex[9], uv);
+            else        return (s == 10) ? texture(u_tex[10], uv) : texture(u_tex[11], uv);
         } else {
-            return (s == 12) ? texture(u_tex[12], uv, -0.75) : texture(u_tex[13], uv, -0.75);
+            return (s == 12) ? texture(u_tex[12], uv) : texture(u_tex[13], uv);
         }
     }
 }
@@ -222,7 +222,7 @@ void main() {
         raw_uv.y = ((fbo_m & 4) != 0) ? clamp(raw_uv.y, 0.004, 0.996) : fract(raw_uv.y);
     }
     vec2 uv = raw_uv * pc.fbo_uv.xy + pc.fbo_uv.zw;
-    vec4 t = texture(u_tex, uv, -0.75);
+    vec4 t = texture(u_tex, uv);
     vec4 col;
     int fn = pc.flags.x;
     if (fn == 0) {
@@ -272,18 +272,18 @@ layout(location = 0) out vec4 frag_color;
 vec4 sample_mt(int s, vec2 uv) {
     if (s < 8) {
         if (s < 4) {
-            if (s < 2) return (s == 0) ? texture(u_tex[0], uv, -0.75) : texture(u_tex[1], uv, -0.75);
-            else       return (s == 2) ? texture(u_tex[2], uv, -0.75) : texture(u_tex[3], uv, -0.75);
+            if (s < 2) return (s == 0) ? texture(u_tex[0], uv) : texture(u_tex[1], uv);
+            else       return (s == 2) ? texture(u_tex[2], uv) : texture(u_tex[3], uv);
         } else {
-            if (s < 6) return (s == 4) ? texture(u_tex[4], uv, -0.75) : texture(u_tex[5], uv, -0.75);
-            else       return (s == 6) ? texture(u_tex[6], uv, -0.75) : texture(u_tex[7], uv, -0.75);
+            if (s < 6) return (s == 4) ? texture(u_tex[4], uv) : texture(u_tex[5], uv);
+            else       return (s == 6) ? texture(u_tex[6], uv) : texture(u_tex[7], uv);
         }
     } else {
         if (s < 12) {
-            if (s < 10) return (s == 8) ? texture(u_tex[8], uv, -0.75) : texture(u_tex[9], uv, -0.75);
-            else        return (s == 10) ? texture(u_tex[10], uv, -0.75) : texture(u_tex[11], uv, -0.75);
+            if (s < 10) return (s == 8) ? texture(u_tex[8], uv) : texture(u_tex[9], uv);
+            else        return (s == 10) ? texture(u_tex[10], uv) : texture(u_tex[11], uv);
         } else {
-            return (s == 12) ? texture(u_tex[12], uv, -0.75) : texture(u_tex[13], uv, -0.75);
+            return (s == 12) ? texture(u_tex[12], uv) : texture(u_tex[13], uv);
         }
     }
 }
