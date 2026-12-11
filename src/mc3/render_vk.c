@@ -866,7 +866,7 @@ static VkDescriptorSet g_hud_ds        = VK_NULL_HANDLE;
 static VkBuffer       g_hud_vbuf       = VK_NULL_HANDLE;
 static VkDeviceMemory g_hud_vbuf_mem   = VK_NULL_HANDLE;
 static void          *g_hud_vbuf_mapped = NULL;
-static int            g_vk_hud_enabled = 1;
+static int            g_vk_hud_enabled = 0;
 extern const uint8_t  mc3_hud_font_5x7[95][5];
 
 /* Per-frame-in-flight resources */
@@ -5767,7 +5767,7 @@ static int vk_init(int w, int h) {
     /* Initialize Vulkan telemetry HUD (font atlas 1024x8 + persistent VBO) */
     {
         const char *he = getenv("MC3_HUD");
-        g_vk_hud_enabled = (he && strcmp(he, "0") == 0) ? 0 : 1;
+        g_vk_hud_enabled = (he && strcmp(he, "0") != 0 && strcmp(he, "off") != 0) ? 1 : 0;
 
         VkSamplerCreateInfo hsi = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
         hsi.magFilter = VK_FILTER_NEAREST; hsi.minFilter = VK_FILTER_NEAREST;

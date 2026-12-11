@@ -206,8 +206,10 @@ void mc3_telemetry_init(const char *log_path, const char *backend) {
     const char *path = log_path;
     if (!path || !path[0]) {
         const char *env = getenv("MC3_LOG");
+        const char *ten = getenv("MC3_TELEMETRY");
         if (env && env[0]) path = env;
-        else path = "mc3_telemetry.log";
+        else if (ten && strcmp(ten, "0") != 0 && strcmp(ten, "off") != 0) path = "mc3_telemetry.log";
+        else path = "off";
     }
 
     if (strcmp(path, "0") == 0 || strcmp(path, "off") == 0 || strcmp(path, "none") == 0) {
