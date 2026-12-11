@@ -1638,10 +1638,10 @@ void mc3_audio_init_sdl(void) {
         memset(&want, 0, sizeof(want));
         memset(&have, 0, sizeof(have));
 #if defined(__aarch64__)
-        /* ArchR PipeWire/rk817 runs cleanly at 48000 Hz / 512 quantum (10.67ms);
-         * matching 512 samples halves output latency and callback granularity. */
+        /* ArchR PipeWire/rk817: 48000 Hz / 1024 quantum (21.33ms) matches PIPEWIRE_LATENCY=1024/48000,
+         * halving PipeWire wakeup overhead and eliminating audio underruns under heavy rain/city load. */
         want.freq = 48000;
-        want.samples = 512;
+        want.samples = 1024;
 #else
         want.freq = 44100;
         want.samples = 1024;
@@ -1690,10 +1690,10 @@ static int gles_init(int w, int h) {
         memset(&want, 0, sizeof(want));
         memset(&have, 0, sizeof(have));
 #if defined(__aarch64__)
-        /* ArchR PipeWire/rk817 runs cleanly at 48000 Hz / 512 quantum (10.67ms);
-         * matching 512 samples halves output latency and callback granularity. */
+        /* ArchR PipeWire/rk817: 48000 Hz / 1024 quantum (21.33ms) matches PIPEWIRE_LATENCY=1024/48000,
+         * halving PipeWire wakeup overhead and eliminating audio underruns under heavy rain/city load. */
         want.freq = 48000;
-        want.samples = 512;
+        want.samples = 1024;
 #else
         want.freq = 44100;
         want.samples = 1024;

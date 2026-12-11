@@ -327,66 +327,7 @@ layout(location = 1) in mediump vec4 a_col;
 layout(location = 2) in highp vec2 a_uv;
 layout(location = 3) in mediump vec3 a_nrm;
 
-layout(set = 1, binding = 0) uniform RawUBO {
-    highp mat4  mvp;
-    highp vec4  wv_z;
-    highp vec4  uv_xform;      /* u_scale, u_off, v_scale, v_off */
-    highp vec4  scales_fog;    /* x=pos_scale, y=nrm_scale, z=fog_far, w=fog_dist */
-    ivec4       modes;         /* x=fog_enable, y=tex_map_mode, z=tex_proj_mode, w=cmat */
-    highp vec4  world_c0;
-    highp vec4  world_c1;
-    highp vec4  world_c2;
-    highp vec4  tmat[3];
-    mediump vec4 env_lu;       /* .xyz, w = rnorm */
-    mediump vec4 env_lv;       /* .xyz, w = spow */
-} ubo;
-
-layout(location = 0) out mediump vec4 v_col;
-layout(location = 1) out highp vec3 v_uvq;
-layout(location = 2) out mediump float v_fog;
-
-void main() {
-    highp vec4 clip = ubo.mvp * vec4(a_pos, 1.0);
-    gl_Position = vec4(clip.x, clip.y, 0.5 * (clip.z + clip.w), clip.w);
-    v_fog = (ubo.modes.x != 0 && ubo.scales_fog.w != 0.0)
-          ? clamp((dot(ubo.wv_z, vec4(a_pos, 1.0)) + ubo.scales_fog.z) * ubo.scales_fog.w, 0.0, 1.0)
-          : 1.0;
-    highp vec2 uv;
-    if (ubo.modes.y == 0) {
-        uv = a_uv * ubo.uv_xform.xz + ubo.uv_xform.yw;
-    } else if (ubo.modes.y == 2) {
-        mediump mat3 W = mat3(ubo.world_c0.xyz, ubo.world_c1.xyz, ubo.world_c2.xyz);
-        mediump vec3 wn = W * (a_nrm * ubo.scales_fog.y);
-        if (ubo.env_lu.w > 0.5) wn = -wn;
-        mediump float wl = length(wn);
-        if (wl > 0.0) wn /= wl;
-        uv = vec2(0.5 * (1.0 + dot(wn, ubo.env_lu.xyz)), 0.5 * (1.0 + dot(wn, ubo.env_lv.xyz)));
-    } else {
-        highp vec3 ti;
-        if (ubo.modes.z == 0) ti = a_pos * ubo.scales_fog.x;
-        else if (ubo.modes.z == 1) ti = vec3(a_uv * ubo.uv_xform.xz + ubo.uv_xform.yw, 1.0);
-        else if (ubo.modes.z == 2) { mediump vec3 n = a_nrm * ubo.scales_fog.y; mediump float nl = length(n); ti = (nl > 0.0) ? (n / nl) : n; }
-        else ti = a_nrm * ubo.scales_fog.y;
-        highp vec4 ti4 = vec4(ti, 1.0);
-        highp float tu = dot(ubo.tmat[0], ti4);
-        highp float tv = dot(ubo.tmat[1], ti4);
-        highp float tq = dot(ubo.tmat[2], ti4);
-        uv = (abs(tq) > 1e-6) ? vec2(tu / tq, tv / tq) : vec2(tu, tv);
-    }
-    v_uvq = vec3(uv, 1.0);
-    v_col = a_col;
-}
-""",
-    ),
-    "vk_vs_raw_lit": (
-        "vert",
-        """#version 450
-layout(location = 0) in highp vec3 a_pos;
-layout(location = 1) in mediump vec4 a_col;
-layout(location = 2) in highp vec2 a_uv;
-layout(location = 3) in mediump vec3 a_nrm;
-
-layout(set = 1, binding = 0) uniform RawUBO {
+struct RawUBO {
     highp mat4   mvp;
     highp vec4   wv_z;
     highp vec4   uv_xform;
@@ -406,90 +347,406 @@ layout(set = 1, binding = 0) uniform RawUBO {
     ivec4        lt_on;
     ivec4        lt_type;
     ivec4        lt_comp;
-    highp vec4   lt_pos[4];     /* .xyz, w = spot_exp[i] */
-    mediump vec4 lt_dir[4];     /* .xyz, w = spot_cut[i] */
+    highp vec4   lt_pos[4];
+    mediump vec4 lt_dir[4];
     mediump vec4 lt_att[4];
     mediump vec4 lt_amb[4];
     mediump vec4 lt_diff[4];
     mediump vec4 lt_spec[4];
-} ubo;
+};
+
+layout(std430, set = 1, binding = 0) readonly buffer RawSSBO {
+    RawUBO items[];
+} ubos;
 
 layout(location = 0) out mediump vec4 v_col;
 layout(location = 1) out highp vec3 v_uvq;
 layout(location = 2) out mediump float v_fog;
 
 void main() {
-    highp vec4 clip = ubo.mvp * vec4(a_pos, 1.0);
+    uint xi = uint(gl_InstanceIndex);
+    highp vec4 clip = ubos.items[xi].mvp * vec4(a_pos, 1.0);
     gl_Position = vec4(clip.x, clip.y, 0.5 * (clip.z + clip.w), clip.w);
-    v_fog = (ubo.modes.x != 0 && ubo.scales_fog.w != 0.0)
-          ? clamp((dot(ubo.wv_z, vec4(a_pos, 1.0)) + ubo.scales_fog.z) * ubo.scales_fog.w, 0.0, 1.0)
+    ivec4 modes = ubos.items[xi].modes;
+    highp vec4 sf = ubos.items[xi].scales_fog;
+    v_fog = (modes.x != 0 && sf.w != 0.0)
+          ? clamp((dot(ubos.items[xi].wv_z, vec4(a_pos, 1.0)) + sf.z) * sf.w, 0.0, 1.0)
           : 1.0;
-    highp mat3 W = mat3(ubo.world_c0.xyz, ubo.world_c1.xyz, ubo.world_c2.xyz);
-    highp vec3 world_t = vec3(ubo.world_c0.w, ubo.world_c1.w, ubo.world_c2.w);
-    mediump vec3 nrm = a_nrm * ubo.scales_fog.y;
-    mediump mat3 Wm = mat3(ubo.world_c0.xyz, ubo.world_c1.xyz, ubo.world_c2.xyz);
+    highp vec2 uv;
+    if (modes.y == 0) {
+        highp vec4 uvx = ubos.items[xi].uv_xform;
+        uv = a_uv * uvx.xz + uvx.yw;
+    } else if (modes.y == 2) {
+        mediump mat3 W = mat3(ubos.items[xi].world_c0.xyz, ubos.items[xi].world_c1.xyz, ubos.items[xi].world_c2.xyz);
+        mediump vec3 wn = W * (a_nrm * sf.y);
+        if (ubos.items[xi].env_lu.w > 0.5) wn = -wn;
+        mediump float wl = length(wn);
+        if (wl > 0.0) wn /= wl;
+        uv = vec2(0.5 * (1.0 + dot(wn, ubos.items[xi].env_lu.xyz)), 0.5 * (1.0 + dot(wn, ubos.items[xi].env_lv.xyz)));
+    } else {
+        highp vec3 ti;
+        if (modes.z == 0) ti = a_pos * sf.x;
+        else if (modes.z == 1) { highp vec4 uvx = ubos.items[xi].uv_xform; ti = vec3(a_uv * uvx.xz + uvx.yw, 1.0); }
+        else if (modes.z == 2) { mediump vec3 n = a_nrm * sf.y; mediump float nl = length(n); ti = (nl > 0.0) ? (n / nl) : n; }
+        else ti = a_nrm * sf.y;
+        highp vec4 ti4 = vec4(ti, 1.0);
+        highp float tu = dot(ubos.items[xi].tmat[0], ti4);
+        highp float tv = dot(ubos.items[xi].tmat[1], ti4);
+        highp float tq = dot(ubos.items[xi].tmat[2], ti4);
+        uv = (abs(tq) > 1e-6) ? vec2(tu / tq, tv / tq) : vec2(tu, tv);
+    }
+    v_uvq = vec3(uv, 1.0);
+    v_col = a_col;
+}
+""",
+    ),
+    "vk_vs_raw16_unlit": (
+        "vert",
+        """#version 450
+layout(location = 0) in highp vec3 a_pos;
+layout(location = 1) in mediump vec4 a_col;
+layout(location = 2) in highp vec2 a_uv;
+layout(location = 3) in mediump vec3 a_nrm;
+layout(location = 4) in uint a_xidx;
+
+struct RawUBO {
+    highp mat4   mvp;
+    highp vec4   wv_z;
+    highp vec4   uv_xform;
+    highp vec4   scales_fog;
+    ivec4        modes;
+    highp vec4   world_c0;
+    highp vec4   world_c1;
+    highp vec4   world_c2;
+    highp vec4   tmat[3];
+    mediump vec4 env_lu;
+    mediump vec4 env_lv;
+    mediump vec4 mat_emis;
+    mediump vec4 mat_amb;
+    mediump vec4 mat_diff;
+    mediump vec4 mat_spec;
+    mediump vec4 lt_global_amb;
+    ivec4        lt_on;
+    ivec4        lt_type;
+    ivec4        lt_comp;
+    highp vec4   lt_pos[4];
+    mediump vec4 lt_dir[4];
+    mediump vec4 lt_att[4];
+    mediump vec4 lt_amb[4];
+    mediump vec4 lt_diff[4];
+    mediump vec4 lt_spec[4];
+};
+
+layout(std430, set = 1, binding = 0) readonly buffer RawSSBO {
+    RawUBO items[];
+} ubos;
+
+layout(location = 0) out mediump vec4 v_col;
+layout(location = 1) out highp vec3 v_uvq;
+layout(location = 2) out mediump float v_fog;
+
+void main() {
+    uint xi = a_xidx;
+    highp vec4 clip = ubos.items[xi].mvp * vec4(a_pos, 1.0);
+    gl_Position = vec4(clip.x, clip.y, 0.5 * (clip.z + clip.w), clip.w);
+    ivec4 modes = ubos.items[xi].modes;
+    highp vec4 sf = ubos.items[xi].scales_fog;
+    v_fog = (modes.x != 0 && sf.w != 0.0)
+          ? clamp((dot(ubos.items[xi].wv_z, vec4(a_pos, 1.0)) + sf.z) * sf.w, 0.0, 1.0)
+          : 1.0;
+    highp vec2 uv;
+    if (modes.y == 0) {
+        highp vec4 uvx = ubos.items[xi].uv_xform;
+        uv = a_uv * uvx.xz + uvx.yw;
+    } else if (modes.y == 2) {
+        mediump mat3 W = mat3(ubos.items[xi].world_c0.xyz, ubos.items[xi].world_c1.xyz, ubos.items[xi].world_c2.xyz);
+        mediump vec3 wn = W * (a_nrm * sf.y);
+        if (ubos.items[xi].env_lu.w > 0.5) wn = -wn;
+        mediump float wl = length(wn);
+        if (wl > 0.0) wn /= wl;
+        uv = vec2(0.5 * (1.0 + dot(wn, ubos.items[xi].env_lu.xyz)), 0.5 * (1.0 + dot(wn, ubos.items[xi].env_lv.xyz)));
+    } else {
+        highp vec3 ti;
+        if (modes.z == 0) ti = a_pos * sf.x;
+        else if (modes.z == 1) { highp vec4 uvx = ubos.items[xi].uv_xform; ti = vec3(a_uv * uvx.xz + uvx.yw, 1.0); }
+        else if (modes.z == 2) { mediump vec3 n = a_nrm * sf.y; mediump float nl = length(n); ti = (nl > 0.0) ? (n / nl) : n; }
+        else ti = a_nrm * sf.y;
+        highp vec4 ti4 = vec4(ti, 1.0);
+        highp float tu = dot(ubos.items[xi].tmat[0], ti4);
+        highp float tv = dot(ubos.items[xi].tmat[1], ti4);
+        highp float tq = dot(ubos.items[xi].tmat[2], ti4);
+        uv = (abs(tq) > 1e-6) ? vec2(tu / tq, tv / tq) : vec2(tu, tv);
+    }
+    v_uvq = vec3(uv, 1.0);
+    v_col = a_col;
+}
+""",
+    ),
+    "vk_vs_raw_lit": (
+        "vert",
+        """#version 450
+layout(location = 0) in highp vec3 a_pos;
+layout(location = 1) in mediump vec4 a_col;
+layout(location = 2) in highp vec2 a_uv;
+layout(location = 3) in mediump vec3 a_nrm;
+
+struct RawUBO {
+    highp mat4   mvp;
+    highp vec4   wv_z;
+    highp vec4   uv_xform;
+    highp vec4   scales_fog;
+    ivec4        modes;
+    highp vec4   world_c0;
+    highp vec4   world_c1;
+    highp vec4   world_c2;
+    highp vec4   tmat[3];
+    mediump vec4 env_lu;
+    mediump vec4 env_lv;
+    mediump vec4 mat_emis;
+    mediump vec4 mat_amb;
+    mediump vec4 mat_diff;
+    mediump vec4 mat_spec;
+    mediump vec4 lt_global_amb;
+    ivec4        lt_on;
+    ivec4        lt_type;
+    ivec4        lt_comp;
+    highp vec4   lt_pos[4];
+    mediump vec4 lt_dir[4];
+    mediump vec4 lt_att[4];
+    mediump vec4 lt_amb[4];
+    mediump vec4 lt_diff[4];
+    mediump vec4 lt_spec[4];
+};
+
+layout(std430, set = 1, binding = 0) readonly buffer RawSSBO {
+    RawUBO items[];
+} ubos;
+
+layout(location = 0) out mediump vec4 v_col;
+layout(location = 1) out highp vec3 v_uvq;
+layout(location = 2) out mediump float v_fog;
+
+void main() {
+    uint xi = uint(gl_InstanceIndex);
+    highp vec4 clip = ubos.items[xi].mvp * vec4(a_pos, 1.0);
+    gl_Position = vec4(clip.x, clip.y, 0.5 * (clip.z + clip.w), clip.w);
+    ivec4 modes = ubos.items[xi].modes;
+    highp vec4 sf = ubos.items[xi].scales_fog;
+    v_fog = (modes.x != 0 && sf.w != 0.0)
+          ? clamp((dot(ubos.items[xi].wv_z, vec4(a_pos, 1.0)) + sf.z) * sf.w, 0.0, 1.0)
+          : 1.0;
+    highp vec4 wc0 = ubos.items[xi].world_c0;
+    highp vec4 wc1 = ubos.items[xi].world_c1;
+    highp vec4 wc2 = ubos.items[xi].world_c2;
+    highp mat3 W = mat3(wc0.xyz, wc1.xyz, wc2.xyz);
+    highp vec3 world_t = vec3(wc0.w, wc1.w, wc2.w);
+    mediump vec3 nrm = a_nrm * sf.y;
+    mediump mat3 Wm = mat3(wc0.xyz, wc1.xyz, wc2.xyz);
     mediump vec3 wn = Wm * nrm;
-    if (ubo.env_lu.w > 0.5) wn = -wn;
+    if (ubos.items[xi].env_lu.w > 0.5) wn = -wn;
     mediump float wl = length(wn);
     if (wl > 0.0) wn /= wl;
     highp vec2 uv;
-    if (ubo.modes.y == 0) {
-        uv = a_uv * ubo.uv_xform.xz + ubo.uv_xform.yw;
-    } else if (ubo.modes.y == 2) {
-        uv = vec2(0.5 * (1.0 + dot(wn, ubo.env_lu.xyz)), 0.5 * (1.0 + dot(wn, ubo.env_lv.xyz)));
+    if (modes.y == 0) {
+        highp vec4 uvx = ubos.items[xi].uv_xform;
+        uv = a_uv * uvx.xz + uvx.yw;
+    } else if (modes.y == 2) {
+        uv = vec2(0.5 * (1.0 + dot(wn, ubos.items[xi].env_lu.xyz)), 0.5 * (1.0 + dot(wn, ubos.items[xi].env_lv.xyz)));
     } else {
         highp vec3 ti;
-        if (ubo.modes.z == 0) ti = a_pos * ubo.scales_fog.x;
-        else if (ubo.modes.z == 1) ti = vec3(a_uv * ubo.uv_xform.xz + ubo.uv_xform.yw, 1.0);
-        else if (ubo.modes.z == 2) { mediump float nl = length(nrm); ti = (nl > 0.0) ? (nrm / nl) : nrm; }
+        if (modes.z == 0) ti = a_pos * sf.x;
+        else if (modes.z == 1) { highp vec4 uvx = ubos.items[xi].uv_xform; ti = vec3(a_uv * uvx.xz + uvx.yw, 1.0); }
+        else if (modes.z == 2) { mediump float nl = length(nrm); ti = (nl > 0.0) ? (nrm / nl) : nrm; }
         else ti = nrm;
         highp vec4 ti4 = vec4(ti, 1.0);
-        highp float tu = dot(ubo.tmat[0], ti4);
-        highp float tv = dot(ubo.tmat[1], ti4);
-        highp float tq = dot(ubo.tmat[2], ti4);
+        highp float tu = dot(ubos.items[xi].tmat[0], ti4);
+        highp float tv = dot(ubos.items[xi].tmat[1], ti4);
+        highp float tq = dot(ubos.items[xi].tmat[2], ti4);
         uv = (abs(tq) > 1e-6) ? vec2(tu / tq, tv / tq) : vec2(tu, tv);
     }
     v_uvq = vec3(uv, 1.0);
 
-    int cmat = ubo.modes.w;
-    mediump vec4 mat_a = ((cmat & 1) != 0) ? a_col : ubo.mat_amb;
-    mediump vec3 mat_d = ((cmat & 2) != 0) ? a_col.rgb : ubo.mat_diff.rgb;
-    mediump vec3 mat_s = ((cmat & 4) != 0) ? a_col.rgb : ubo.mat_spec.rgb;
-    mediump vec3 rgb = ubo.mat_emis.rgb + mat_a.rgb * ubo.lt_global_amb.rgb;
+    int cmat = modes.w;
+    mediump vec4 mat_a = ((cmat & 1) != 0) ? a_col : ubos.items[xi].mat_amb;
+    mediump vec3 mat_d = ((cmat & 2) != 0) ? a_col.rgb : ubos.items[xi].mat_diff.rgb;
+    mediump vec3 mat_s = ((cmat & 4) != 0) ? a_col.rgb : ubos.items[xi].mat_spec.rgb;
+    mediump vec3 rgb = ubos.items[xi].mat_emis.rgb + mat_a.rgb * ubos.items[xi].lt_global_amb.rgb;
     highp vec3 wp = vec3(0.0);
     bool have_wp = false;
-    mediump float spow = ubo.env_lv.w;
+    mediump float spow = ubos.items[xi].env_lv.w;
+    ivec4 lton = ubos.items[xi].lt_on;
+    ivec4 lttype = ubos.items[xi].lt_type;
+    ivec4 ltcomp = ubos.items[xi].lt_comp;
 
     for (int i = 0; i < 4; i++) {
-        if (ubo.lt_on[i] == 0) continue;
+        if (lton[i] == 0) continue;
         mediump vec3 L;
         mediump float att = 1.0;
-        if (ubo.lt_type[i] == 0) {
-            L = ubo.lt_pos[i].xyz;
+        if (lttype[i] == 0) {
+            L = ubos.items[xi].lt_pos[i].xyz;
         } else {
             if (!have_wp) {
-                wp = W * (a_pos * ubo.scales_fog.x) + world_t;
+                wp = W * (a_pos * sf.x) + world_t;
                 have_wp = true;
             }
-            highp vec3 d = ubo.lt_pos[i].xyz - wp;
+            highp vec3 d = ubos.items[xi].lt_pos[i].xyz - wp;
             highp float dist = length(d);
             L = (dist > 0.0) ? vec3(d / dist) : vec3(0.0);
-            att = 1.0 / max(1e-6, ubo.lt_att[i].x + ubo.lt_att[i].y * dist + ubo.lt_att[i].z * dist * dist);
-            if (ubo.lt_type[i] == 2) {
-                mediump float sd = dot(-L, ubo.lt_dir[i].xyz);
-                if (sd < ubo.lt_dir[i].w) att = 0.0;
-                else att *= pow(max(sd, 0.0), ubo.lt_pos[i].w);
+            mediump vec4 la = ubos.items[xi].lt_att[i];
+            att = 1.0 / max(1e-6, la.x + la.y * dist + la.z * dist * dist);
+            if (lttype[i] == 2) {
+                mediump vec4 ld = ubos.items[xi].lt_dir[i];
+                mediump float sd = dot(-L, ld.xyz);
+                if (sd < ld.w) att = 0.0;
+                else att *= pow(max(sd, 0.0), ubos.items[xi].lt_pos[i].w);
             }
         }
-        rgb += att * (mat_a.rgb * ubo.lt_amb[i].rgb);
+        rgb += att * (mat_a.rgb * ubos.items[xi].lt_amb[i].rgb);
         mediump float ndotl = max(dot(wn, L), 0.0);
         if (ndotl > 0.0) {
-            rgb += att * ndotl * mat_d * ubo.lt_diff[i].rgb;
-            if (ubo.lt_comp[i] == 1 && spow > 0.0) {
+            rgb += att * ndotl * mat_d * ubos.items[xi].lt_diff[i].rgb;
+            if (ltcomp[i] == 1 && spow > 0.0) {
                 mediump vec3 H = normalize(L + vec3(0.0, 0.0, 1.0));
                 mediump float ndoth = max(dot(wn, H), 0.0);
                 if (ndoth > 0.0) {
-                    rgb += att * pow(ndoth, spow) * mat_s * ubo.lt_spec[i].rgb;
+                    rgb += att * pow(ndoth, spow) * mat_s * ubos.items[xi].lt_spec[i].rgb;
+                }
+            }
+        }
+    }
+    v_col = vec4(clamp(rgb, 0.0, 1.0), clamp(mat_a.a, 0.0, 1.0));
+}
+""",
+    ),
+    "vk_vs_raw16_lit": (
+        "vert",
+        """#version 450
+layout(location = 0) in highp vec3 a_pos;
+layout(location = 1) in mediump vec4 a_col;
+layout(location = 2) in highp vec2 a_uv;
+layout(location = 3) in mediump vec3 a_nrm;
+layout(location = 4) in uint a_xidx;
+
+struct RawUBO {
+    highp mat4   mvp;
+    highp vec4   wv_z;
+    highp vec4   uv_xform;
+    highp vec4   scales_fog;
+    ivec4        modes;
+    highp vec4   world_c0;
+    highp vec4   world_c1;
+    highp vec4   world_c2;
+    highp vec4   tmat[3];
+    mediump vec4 env_lu;
+    mediump vec4 env_lv;
+    mediump vec4 mat_emis;
+    mediump vec4 mat_amb;
+    mediump vec4 mat_diff;
+    mediump vec4 mat_spec;
+    mediump vec4 lt_global_amb;
+    ivec4        lt_on;
+    ivec4        lt_type;
+    ivec4        lt_comp;
+    highp vec4   lt_pos[4];
+    mediump vec4 lt_dir[4];
+    mediump vec4 lt_att[4];
+    mediump vec4 lt_amb[4];
+    mediump vec4 lt_diff[4];
+    mediump vec4 lt_spec[4];
+};
+
+layout(std430, set = 1, binding = 0) readonly buffer RawSSBO {
+    RawUBO items[];
+} ubos;
+
+layout(location = 0) out mediump vec4 v_col;
+layout(location = 1) out highp vec3 v_uvq;
+layout(location = 2) out mediump float v_fog;
+
+void main() {
+    uint xi = a_xidx;
+    highp vec4 clip = ubos.items[xi].mvp * vec4(a_pos, 1.0);
+    gl_Position = vec4(clip.x, clip.y, 0.5 * (clip.z + clip.w), clip.w);
+    ivec4 modes = ubos.items[xi].modes;
+    highp vec4 sf = ubos.items[xi].scales_fog;
+    v_fog = (modes.x != 0 && sf.w != 0.0)
+          ? clamp((dot(ubos.items[xi].wv_z, vec4(a_pos, 1.0)) + sf.z) * sf.w, 0.0, 1.0)
+          : 1.0;
+    highp vec4 wc0 = ubos.items[xi].world_c0;
+    highp vec4 wc1 = ubos.items[xi].world_c1;
+    highp vec4 wc2 = ubos.items[xi].world_c2;
+    highp mat3 W = mat3(wc0.xyz, wc1.xyz, wc2.xyz);
+    highp vec3 world_t = vec3(wc0.w, wc1.w, wc2.w);
+    mediump vec3 nrm = a_nrm * sf.y;
+    mediump mat3 Wm = mat3(wc0.xyz, wc1.xyz, wc2.xyz);
+    mediump vec3 wn = Wm * nrm;
+    if (ubos.items[xi].env_lu.w > 0.5) wn = -wn;
+    mediump float wl = length(wn);
+    if (wl > 0.0) wn /= wl;
+    highp vec2 uv;
+    if (modes.y == 0) {
+        highp vec4 uvx = ubos.items[xi].uv_xform;
+        uv = a_uv * uvx.xz + uvx.yw;
+    } else if (modes.y == 2) {
+        uv = vec2(0.5 * (1.0 + dot(wn, ubos.items[xi].env_lu.xyz)), 0.5 * (1.0 + dot(wn, ubos.items[xi].env_lv.xyz)));
+    } else {
+        highp vec3 ti;
+        if (modes.z == 0) ti = a_pos * sf.x;
+        else if (modes.z == 1) { highp vec4 uvx = ubos.items[xi].uv_xform; ti = vec3(a_uv * uvx.xz + uvx.yw, 1.0); }
+        else if (modes.z == 2) { mediump float nl = length(nrm); ti = (nl > 0.0) ? (nrm / nl) : nrm; }
+        else ti = nrm;
+        highp vec4 ti4 = vec4(ti, 1.0);
+        highp float tu = dot(ubos.items[xi].tmat[0], ti4);
+        highp float tv = dot(ubos.items[xi].tmat[1], ti4);
+        highp float tq = dot(ubos.items[xi].tmat[2], ti4);
+        uv = (abs(tq) > 1e-6) ? vec2(tu / tq, tv / tq) : vec2(tu, tv);
+    }
+    v_uvq = vec3(uv, 1.0);
+
+    int cmat = modes.w;
+    mediump vec4 mat_a = ((cmat & 1) != 0) ? a_col : ubos.items[xi].mat_amb;
+    mediump vec3 mat_d = ((cmat & 2) != 0) ? a_col.rgb : ubos.items[xi].mat_diff.rgb;
+    mediump vec3 mat_s = ((cmat & 4) != 0) ? a_col.rgb : ubos.items[xi].mat_spec.rgb;
+    mediump vec3 rgb = ubos.items[xi].mat_emis.rgb + mat_a.rgb * ubos.items[xi].lt_global_amb.rgb;
+    highp vec3 wp = vec3(0.0);
+    bool have_wp = false;
+    mediump float spow = ubos.items[xi].env_lv.w;
+    ivec4 lton = ubos.items[xi].lt_on;
+    ivec4 lttype = ubos.items[xi].lt_type;
+    ivec4 ltcomp = ubos.items[xi].lt_comp;
+
+    for (int i = 0; i < 4; i++) {
+        if (lton[i] == 0) continue;
+        mediump vec3 L;
+        mediump float att = 1.0;
+        if (lttype[i] == 0) {
+            L = ubos.items[xi].lt_pos[i].xyz;
+        } else {
+            if (!have_wp) {
+                wp = W * (a_pos * sf.x) + world_t;
+                have_wp = true;
+            }
+            highp vec3 d = ubos.items[xi].lt_pos[i].xyz - wp;
+            highp float dist = length(d);
+            L = (dist > 0.0) ? vec3(d / dist) : vec3(0.0);
+            mediump vec4 la = ubos.items[xi].lt_att[i];
+            att = 1.0 / max(1e-6, la.x + la.y * dist + la.z * dist * dist);
+            if (lttype[i] == 2) {
+                mediump vec4 ld = ubos.items[xi].lt_dir[i];
+                mediump float sd = dot(-L, ld.xyz);
+                if (sd < ld.w) att = 0.0;
+                else att *= pow(max(sd, 0.0), ubos.items[xi].lt_pos[i].w);
+            }
+        }
+        rgb += att * (mat_a.rgb * ubos.items[xi].lt_amb[i].rgb);
+        mediump float ndotl = max(dot(wn, L), 0.0);
+        if (ndotl > 0.0) {
+            rgb += att * ndotl * mat_d * ubos.items[xi].lt_diff[i].rgb;
+            if (ltcomp[i] == 1 && spow > 0.0) {
+                mediump vec3 H = normalize(L + vec3(0.0, 0.0, 1.0));
+                mediump float ndoth = max(dot(wn, H), 0.0);
+                if (ndoth > 0.0) {
+                    rgb += att * pow(ndoth, spow) * mat_s * ubos.items[xi].lt_spec[i].rgb;
                 }
             }
         }

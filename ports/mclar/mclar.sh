@@ -90,12 +90,13 @@ fi
 # PSP disc paths (disc0:/..., umd0:) are resolved under <data root>/.
 MC3_DATA="${MC3_DATA:-$PORT_ROOT/data}"
 
-# Cap CPU at 1.296 GHz performance (much lower voltage than 1.416 GHz overdrive,
-# ~30% less heat so RK3326 never hits the 85C -> 600-816 MHz thermal throttle cliff)
-# and cap GPU at 480 MHz simple_ondemand.
+# Cap CPU at 1.296 GHz with schedutil (scales down during light cinematics/menus
+# so RK3326 stays cool instead of pre-heating to the 85C -> 816 MHz throttle cliff,
+# while boosting immediately to 1.296 GHz during races) and cap GPU at 480 MHz.
 if [ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
     echo 1296000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null || true
-    echo performance > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
+    echo schedutil > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || \
+        echo ondemand > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
     echo simple_ondemand > /sys/class/devfreq/ff400000.gpu/governor 2>/dev/null || true
     echo 480000000 > /sys/class/devfreq/ff400000.gpu/max_freq 2>/dev/null || true
     echo performance > /sys/class/devfreq/dmc/governor 2>/dev/null || true
