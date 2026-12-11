@@ -3712,6 +3712,17 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
                     dst[k].u = tq[0]; dst[k].v = tq[1];
                     dst[k].nx = 0; dst[k].ny = 0; dst[k].nz = 127; dst[k]._npad = 0;
                 }
+            } else if (pfmt == 3 && tfmt == 2 && cfmt == 7 && !need_nrm) {
+                for (uint32_t k = 0; k < nverts; k++) {
+                    const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
+                    float pq[3]; uint16_t tq[2];
+                    memcpy(pq, vp + po, 12);
+                    memcpy(tq, vp + to, 4);
+                    dst[k].x = pq[0]; dst[k].y = pq[1]; dst[k].z = pq[2];
+                    memcpy(&dst[k].rgba, vp + co, 4);
+                    dst[k].u = (float)tq[0]; dst[k].v = (float)tq[1];
+                    dst[k].nx = 0; dst[k].ny = 0; dst[k].nz = 127; dst[k]._npad = 0;
+                }
             } else {
                 if (rp) { g_rp_fbv += nverts; g_rp_fb_vtype = vtype; g_rp_fb_nrm = (uint32_t)has_nrm; }
                 for (uint32_t k = 0; k < nverts; k++) {
