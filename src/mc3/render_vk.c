@@ -4147,14 +4147,34 @@ static void vk_present(void) {
                 while (now_us < next_present_us && !psp_exit_requested()) {
                     uint64_t rem = next_present_us - now_us;
                     if (in_ge_worker) {
-                        if (rem > 250ULL) usleep((useconds_t)(rem - 150ULL));
-                        else break;
+                        if (rem > 200ULL) {
+                            uint64_t wake_us = next_present_us - 150ULL;
+                            struct timespec ts;
+                            ts.tv_sec  = (time_t)(wake_us / 1000000ULL);
+                            ts.tv_nsec = (long)((wake_us % 1000000ULL) * 1000ULL);
+                            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+                        } else {
+                            /* Short spin (< 200 us) for sub-50 us framepacing accuracy */
+                            while (vk_now_us() < next_present_us && !psp_exit_requested()) {
+#if defined(__aarch64__)
+                                __asm__ volatile("yield");
+#endif
+                            }
+                            now_us = vk_now_us();
+                            break;
+                        }
                     } else if (rem > 2000ULL) {
                         psp_threadman_yield();
-                    } else if (rem > 250ULL) {
+                    } else if (rem > 200ULL) {
                         psp_threadman_sleep_us(rem - 150ULL);
                     } else {
                         psp_threadman_yield_now();
+                        while (vk_now_us() < next_present_us && !psp_exit_requested()) {
+#if defined(__aarch64__)
+                            __asm__ volatile("yield");
+#endif
+                        }
+                        now_us = vk_now_us();
                         break;
                     }
                     yielded = 1;
@@ -4163,7 +4183,7 @@ static void vk_present(void) {
                 if (!yielded && !in_ge_worker) psp_threadman_yield_now();
                 pace_wait_ms = (double)(now_us - w0) / 1000.0;
                 next_present_us += 16667ULL;
-                if (next_present_us < now_us) {
+                if (next_present_us + 16667ULL < now_us) {
                     next_present_us = now_us + 16667ULL;
                 }
             }
@@ -5066,20 +5086,28 @@ static int vk_create_swapchain(void) {
     VkPresentModeKHR pms[16];
     if (pmc > 16) pmc = 16;
     p_vkGetPhysicalDeviceSurfacePresentModesKHR(g_phys, g_surface, &pmc, pms);
-    int vsync = 0; /* Prefer MAILBOX (tear-free, non-blocking) on Wayland; FIFO fallback */
+    int vsync = 0; /* VSync OFF by default: prefer IMMEDIATE, then MAILBOX, FIFO_RELAXED, FIFO */
     const char *ve = getenv("MC3_VSYNC");
     if (ve && *ve) vsync = atoi(ve);
     VkPresentModeKHR pm = VK_PRESENT_MODE_FIFO_KHR;
     if (!vsync) {
         int has_mb = 0, has_imm = 0, has_fr = 0;
         for (uint32_t i = 0; i < pmc; i++) {
-            if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR) has_mb = 1;
-            else if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) has_imm = 1;
+            if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) has_imm = 1;
+            else if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR) has_mb = 1;
             else if (pms[i] == VK_PRESENT_MODE_FIFO_RELAXED_KHR) has_fr = 1;
         }
-        if (has_mb) pm = VK_PRESENT_MODE_MAILBOX_KHR;
-        else if (has_imm) pm = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        if (has_imm) pm = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        else if (has_mb) pm = VK_PRESENT_MODE_MAILBOX_KHR;
         else if (has_fr) pm = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+    }
+    static int s_pm_logged = 0;
+    if (!s_pm_logged) {
+        s_pm_logged = 1;
+        const char *pmn = (pm == VK_PRESENT_MODE_IMMEDIATE_KHR) ? "IMMEDIATE" :
+                          (pm == VK_PRESENT_MODE_MAILBOX_KHR) ? "MAILBOX" :
+                          (pm == VK_PRESENT_MODE_FIFO_RELAXED_KHR) ? "FIFO_RELAXED" : "FIFO";
+        fprintf(stderr, "vk: swapchain presentMode=%s (vsync=%d, avail=%u)\n", pmn, vsync, pmc);
     }
 
     if (caps.currentExtent.width != UINT32_MAX && caps.currentExtent.width > 0) {
