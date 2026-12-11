@@ -90,12 +90,12 @@ fi
 # PSP disc paths (disc0:/..., umd0:) are resolved under <data root>/.
 MC3_DATA="${MC3_DATA:-$PORT_ROOT/data}"
 
-# Cap CPU at 1.296 GHz with schedutil (scales down during light cinematics/menus
-# so RK3326 stays cool instead of pre-heating to the 85C -> 816 MHz throttle cliff,
-# while boosting immediately to 1.296 GHz during races) and cap GPU at 480 MHz.
+# Cap CPU at 1.200 GHz with schedutil (lower voltage step than 1.296 GHz so RK3326
+# stays below the 83-85C thermal throttle cliff instead of oscillating down to 816 MHz;
+# min 816 MHz keeps FMVs/menus smooth without pre-heating) and cap GPU at 480 MHz.
 if [ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
-    echo 1008000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq 2>/dev/null || true
-    echo 1296000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null || true
+    echo 816000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq 2>/dev/null || true
+    echo 1200000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null || true
     echo schedutil > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || \
         echo ondemand > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
     echo simple_ondemand > /sys/class/devfreq/ff400000.gpu/governor 2>/dev/null || true
