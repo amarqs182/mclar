@@ -320,6 +320,7 @@ typedef struct {
     uint32_t       data_hash;
     uint8_t        is_raw;
     uint8_t        is_raw16;
+    uint8_t        opaque_alpha;
     uint8_t        raw_lit;
     uint16_t       xform_idx;
     uint32_t       raw_vbase;
@@ -882,6 +883,9 @@ typedef struct {
     void            *raw_ubuf_mapped;
     VkDescriptorSet  ubo_ds;
     VkDescriptorPool mt_pool;
+    VkBuffer         stg_buf;
+    VkDeviceMemory   stg_mem;
+    uint8_t         *stg_mapped;
 } vk_frame_res;
 
 static vk_frame_res g_frames[VK_MAX_FRAMES_IN_FLIGHT];
@@ -1269,7 +1273,7 @@ static vk_fbo_slot *vk_get_fbo(uint32_t target_off, int create) {
          * is exact 1:1 PSP texels); 256x192 RGBA8888 for 0x156000 bloom to keep
          * Mali-G31 Vulkan host FPS locked 1:1 with guest 30 FPS. */
         if (target_off == 0x154000u) {
-            if (fw > 480 && fh > 272) { fw = 480; fh = 272; }
+            if (fw > 240 && fh > 136) { fw = 240; fh = 136; }
         } else if (is_pp && fw > 256 && fh > 192) {
             fw = 256; fh = 192;
         }
@@ -3818,6 +3822,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
     }
 
     const uint8_t raw_lit = xf->lt_enable ? 1u : 0u;
+    const uint8_t opq_a = (cfmt == 4 || (cfmt == 0 && (xf->material >> 24) == 0xFFu)) ? 1u : 0u;
     uint64_t rp_t3 = rp ? vk_now_us() : 0;
     if (rp) g_rp_ubo_us += rp_t3 - rp_t2;
 
@@ -3827,6 +3832,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
         g_psp_ge_ds_gen == s_last_cmd_ds_gen && g_stage.cmd_count > 0u) {
         vk_cmd *prev = &g_stage.cmds[g_stage.cmd_count - 1u];
         if (prev->is_raw && prev->is_raw16 == (uint8_t)is_raw16 &&
+            prev->opaque_alpha == opq_a &&
             prev->target_addr == g_fb_addr && prev->mt_count == 0 &&
             prev->xform_idx == xidx && prev->raw_lit == raw_lit && prev->prim_topo == topo &&
             prev->raw_first_idx + prev->vert_count == first_idx &&
@@ -3922,6 +3928,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
     if (g_mc3_cfg.draw_merge_en && g_stage.cmd_count > 0u) {
         vk_cmd *prev = &g_stage.cmds[g_stage.cmd_count - 1u];
         if (prev->is_raw && prev->is_raw16 == (uint8_t)is_raw16 &&
+            prev->opaque_alpha == opq_a &&
             prev->target_addr == g_fb_addr && prev->mt_count == 0 &&
             vbase >= prev->raw_vbase &&
             (vbase - prev->raw_vbase) + nverts <= 65535u &&
@@ -3986,6 +3993,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
     dst_cmd->data_hash = cmd_data_hash;
     dst_cmd->is_raw = 1;
     dst_cmd->is_raw16 = (uint8_t)is_raw16;
+    dst_cmd->opaque_alpha = opq_a;
     dst_cmd->raw_lit = raw_lit;
     dst_cmd->xform_idx = xidx;
     dst_cmd->raw_vbase = vbase;
@@ -4527,7 +4535,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
     int c_sx0 = -1, c_sy0 = -1, c_sw = -1, c_sh = -1;
     int c_ztest = -1, c_zwrite = -1, c_zfunc = -1;
     int c_cull = -1, c_cdir = -1, c_topo = -1;
-    int c_sten = -1, c_sfunc = -1, c_sref = -1, c_smask = -1;
+    int c_sten = -1, c_sfunc = -1, c_sref = -1, c_smask = -1, c_swmask = -1;
     int c_sf = -1, c_szf = -1, c_szp = -1;
     uint32_t c_bfix = UINT32_MAX;
     vk_push_const c_pc;
@@ -4714,7 +4722,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                     cur_vb_raw = 0; cur_ubo_idx = UINT32_MAX;
                     c_sx0 = -1; c_ztest = -1; c_zwrite = -1; c_zfunc = -1;
                     c_cull = -1; c_cdir = -1; c_topo = -1;
-                    c_sten = -1; c_sfunc = -1; c_smask = -1; c_sref = -1;
+                    c_sten = -1; c_sfunc = -1; c_smask = -1; c_sref = -1; c_swmask = -1;
                     c_pc_valid = 0;
                 }
             } else if (fbo_src && fbo_src->has_ge_draws && fbo_src != cur_fbo) {
@@ -4743,7 +4751,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 cur_vb_raw = 0; cur_ubo_idx = UINT32_MAX;
                 c_sx0 = -1; c_ztest = -1; c_zwrite = -1; c_zfunc = -1;
                 c_cull = -1; c_cdir = -1; c_topo = -1;
-                c_sten = -1; c_sfunc = -1; c_smask = -1; c_sref = -1;
+                c_sten = -1; c_sfunc = -1; c_smask = -1; c_sref = -1; c_swmask = -1;
                 c_pc_valid = 0;
                 if (is_full_clear) {
                     cur_fbo->has_ge_draws = 1;
@@ -4753,18 +4761,35 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             }
         }
 
-        /* Alpha-test no-op elimination */
+        /* Alpha-test no-op elimination (re-enables Mali-G31 Early-Z / FPK!) */
         int eff_atest = 0;
+        int eff_tex_en = st->tex_enable && (cfg_tex_en || st->through);
         if (!st->clear && st->atest && cfg_atest_en) {
             int am = st->atest_mask & 0xFF;
             int ar = st->atest_ref & am;
             int af = st->atest_func;
             if (af == 0 || (af == 4 && ar == 0) || (af == 6 && ar == am)) continue;
-            if (!(af == 1 || (af == 7 && ar == 0) || (af == 5 && ar == am))) eff_atest = 1;
+            if (!(af == 1 || (af == 7 && ar == 0) || (af == 5 && ar == am))) {
+                /* If both vertex alpha and sampled texture alpha are guaranteed 0xFF,
+                 * evaluate alpha test on CPU to avoid fragment discard and unlock Early-Z! */
+                int tex_a_opaque = (!eff_tex_en || !st->tex_alpha || st->tex_fmt == PSP_TPSM_565);
+                if (c->is_raw && c->opaque_alpha && tex_a_opaque) {
+                    int a255 = 255 & am;
+                    int pass = (af == 2) ? (a255 == ar) :
+                               (af == 3) ? (a255 != ar) :
+                               (af == 4) ? (a255 <  ar) :
+                               (af == 5) ? (a255 <= ar) :
+                               (af == 6) ? (a255 >  ar) :
+                                           (a255 >= ar);
+                    if (!pass) continue;
+                    eff_atest = 0;
+                } else {
+                    eff_atest = 1;
+                }
+            }
         }
 
         int sh_id;
-        int eff_tex_en = st->tex_enable && (cfg_tex_en || st->through);
         if (st->clear || (!eff_tex_en && !eff_atest)) {
             sh_id = VK_SH_NOTEX;
             if (g_gpu_prof_en) g_gp_sh_nt++;
@@ -4899,8 +4924,11 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 p_vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, st->stencil_mask);
                 c_smask = st->stencil_mask;
             }
-            p_vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK,
-                                       (st->mask_alpha != 0xFFu) ? 0xFFu : 0x00u);
+            uint32_t want_swm = (st->mask_alpha != 0xFFu) ? 0xFFu : 0x00u;
+            if ((int)want_swm != c_swmask) {
+                p_vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, want_swm);
+                c_swmask = (int)want_swm;
+            }
             if (st->stencil_ref != c_sref) {
                 p_vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, st->stencil_ref);
                 c_sref = st->stencil_ref;
@@ -5043,9 +5071,15 @@ static int vk_create_swapchain(void) {
     if (ve && *ve) vsync = atoi(ve);
     VkPresentModeKHR pm = VK_PRESENT_MODE_FIFO_KHR;
     if (!vsync) {
+        int has_mb = 0, has_imm = 0, has_fr = 0;
         for (uint32_t i = 0; i < pmc; i++) {
-            if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR) { pm = VK_PRESENT_MODE_MAILBOX_KHR; break; }
+            if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR) has_mb = 1;
+            else if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) has_imm = 1;
+            else if (pms[i] == VK_PRESENT_MODE_FIFO_RELAXED_KHR) has_fr = 1;
         }
+        if (has_mb) pm = VK_PRESENT_MODE_MAILBOX_KHR;
+        else if (has_imm) pm = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        else if (has_fr) pm = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
     }
 
     if (caps.currentExtent.width != UINT32_MAX && caps.currentExtent.width > 0) {
@@ -5163,6 +5197,8 @@ static void vk_shutdown(void) {
             if (g_frames[i].raw_ubuf) p_vkDestroyBuffer(g_dev, g_frames[i].raw_ubuf, NULL);
             if (g_frames[i].raw_ubuf_mem) p_vkFreeMemory(g_dev, g_frames[i].raw_ubuf_mem, NULL);
             if (g_frames[i].mt_pool) p_vkDestroyDescriptorPool(g_dev, g_frames[i].mt_pool, NULL);
+            if (g_frames[i].stg_buf) p_vkDestroyBuffer(g_dev, g_frames[i].stg_buf, NULL);
+            if (g_frames[i].stg_mem) p_vkFreeMemory(g_dev, g_frames[i].stg_mem, NULL);
         }
         p_vkDestroyDevice(g_dev, NULL);
         g_dev = VK_NULL_HANDLE;
@@ -5580,26 +5616,27 @@ static int vk_init(int w, int h) {
         dpci.maxSets = VK_MT_DESC_PER_FRAME;
         dpci.poolSizeCount = 1; dpci.pPoolSizes = &ps;
         p_vkCreateDescriptorPool(g_dev, &dpci, NULL, &fr->mt_pool);
-    }
 
-    /* Texture staging buffer */
-    {
-        VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-        bci.size = VK_TEX_STAGING_BYTES;
-        bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        p_vkCreateBuffer(g_dev, &bci, NULL, &g_stg_buf);
-        VkMemoryRequirements req;
-        p_vkGetBufferMemoryRequirements(g_dev, g_stg_buf, &req);
-        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        /* Per-frame texture staging buffer (race-free with VK_MAX_FRAMES_IN_FLIGHT > 1) */
+        VkBufferCreateInfo sbci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        sbci.size = VK_TEX_STAGING_BYTES;
+        sbci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        p_vkCreateBuffer(g_dev, &sbci, NULL, &fr->stg_buf);
+        p_vkGetBufferMemoryRequirements(g_dev, fr->stg_buf, &req);
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = vk_find_mem_type(req.memoryTypeBits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        p_vkAllocateMemory(g_dev, &mai, NULL, &g_stg_mem);
-        p_vkBindBufferMemory(g_dev, g_stg_buf, g_stg_mem, 0);
-        void *mp = NULL;
-        p_vkMapMemory(g_dev, g_stg_mem, 0, VK_TEX_STAGING_BYTES, 0, &mp);
-        g_stg_mapped = (uint8_t *)mp;
+        p_vkAllocateMemory(g_dev, &mai, NULL, &fr->stg_mem);
+        p_vkBindBufferMemory(g_dev, fr->stg_buf, fr->stg_mem, 0);
+        void *smp = NULL;
+        p_vkMapMemory(g_dev, fr->stg_mem, 0, VK_TEX_STAGING_BYTES, 0, &smp);
+        fr->stg_mapped = (uint8_t *)smp;
     }
+
+    /* Point active staging buffer at frame 0 for init uploads */
+    g_stg_buf = g_frames[0].stg_buf;
+    g_stg_mem = g_frames[0].stg_mem;
+    g_stg_mapped = g_frames[0].stg_mapped;
 
     /* 1x1 white fallback texture + 480x272 SW fallback texture */
     {
@@ -5962,6 +5999,9 @@ void vulkan_present_loop(void) {
         if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) continue;
         p_vkResetFences(g_dev, 1, &fr->fence);
         p_vkResetCommandPool(g_dev, fr->cmd_pool, 0);
+        g_stg_buf = fr->stg_buf;
+        g_stg_mapped = fr->stg_mapped;
+        g_stg_off = 0;
 
         VkCommandBuffer cmd = fr->cmd;
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
