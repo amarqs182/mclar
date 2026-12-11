@@ -2314,18 +2314,25 @@ static void vk_stage_push_cmd(uint8_t prim_topo, uint32_t first_vert, uint32_t v
     }
 
     static uint32_t last_clut_epoch = 0, last_clut_gen = UINT32_MAX;
+    static uint32_t last_clut_off = 0, last_clut_hlen = 0;
     static uint32_t last_clut_offset = UINT32_MAX, last_clut_hash = 0;
     uint32_t cmd_clut_offset = UINT32_MAX, cmd_clut_len = 0, cmd_clut_hash = 0;
     if (new_st.tex_enable && st->clut &&
         (new_st.tex_fmt == PSP_TPSM_T4 || new_st.tex_fmt == PSP_TPSM_T8 ||
          new_st.tex_fmt == PSP_TPSM_T16 || new_st.tex_fmt == PSP_TPSM_T32)) {
+        uint32_t clut_sz = 1024u;
+        uint32_t esz = (new_st.clut_fmt == 3) ? 4u : 2u;
+        uint32_t off = ((uint32_t)new_st.clut_start << 4) * esz;
+        uint32_t hlen = (new_st.tex_fmt == PSP_TPSM_T4) ? (16u * esz) : (((uint32_t)new_st.clut_mask + 1u) * esz);
+        if (off >= clut_sz) { off = 0u; hlen = clut_sz; }
+        else if (off + hlen > clut_sz) { hlen = clut_sz - off; }
         if (last_clut_epoch == g_stage_tex_epoch && last_clut_gen == new_st.clut_gen &&
+            last_clut_off == off && last_clut_hlen == hlen &&
             last_clut_offset != UINT32_MAX) {
             cmd_clut_offset = last_clut_offset;
             cmd_clut_len = 1024u;
             cmd_clut_hash = last_clut_hash;
         } else {
-            uint32_t clut_sz = 1024u;
             if (g_stage.clut_bytes + clut_sz > g_stage.clut_cap) {
                 uint32_t ncap = g_stage.clut_cap ? g_stage.clut_cap * 2u : 65536u;
                 while (ncap < g_stage.clut_bytes + clut_sz) ncap *= 2u;
@@ -2336,15 +2343,12 @@ static void vk_stage_push_cmd(uint8_t prim_topo, uint32_t first_vert, uint32_t v
                 memcpy(g_stage.cluts + g_stage.clut_bytes, st->clut, clut_sz);
                 cmd_clut_offset = g_stage.clut_bytes;
                 cmd_clut_len = clut_sz;
-                uint32_t esz = (new_st.clut_fmt == 3) ? 4u : 2u;
-                uint32_t off = ((uint32_t)new_st.clut_start << 4) * esz;
-                uint32_t hlen = (new_st.tex_fmt == PSP_TPSM_T4) ? (16u * esz) : (((uint32_t)new_st.clut_mask + 1u) * esz);
-                if (off >= clut_sz) { off = 0u; hlen = clut_sz; }
-                else if (off + hlen > clut_sz) { hlen = clut_sz - off; }
                 cmd_clut_hash = fnv1a_32(st->clut + off, hlen);
                 g_stage.clut_bytes += clut_sz;
                 last_clut_epoch = g_stage_tex_epoch;
                 last_clut_gen = new_st.clut_gen;
+                last_clut_off = off;
+                last_clut_hlen = hlen;
                 last_clut_offset = cmd_clut_offset;
                 last_clut_hash = cmd_clut_hash;
             }
@@ -4393,18 +4397,18 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                     }
                 }
                 const vk_vert *v0 = (!kc->is_raw && kc->vert_count) ? &fl->verts[kc->first_vert] : NULL;
+                const vk_vert *v2 = (!kc->is_raw && kc->vert_count >= 3) ? &fl->verts[kc->first_vert + 2] : v0;
                 fprintf(df,
-                        "C%03u tgt=%06x clr=%d v=%u mt=%u box=(%.2f,%.2f..%.2f,%.2f z=%.3f..%.3f) tex=%d(%08x fmt=%d %dx%d fn=%d a=%d d=%d cu=%d cv=%d) bl=%d(op=%d s=%d d=%d sf=%06x df=%06x) z=%d/%d/%d st=%d(fn=%d ref=%02x %d/%d/%d) cull=%d/%d col0=%08x\n",
+                        "C%03u tgt=%06x clr=%d v=%u mt=%u box=(%.2f,%.2f..%.2f,%.2f z=%.3f..%.3f) uv=(%.2f,%.2f/%.2f..%.2f,%.2f/%.2f) tex=%d(%08x fmt=%d %dx%d bw=%d sw=%d fn=%d a=%d d=%d cu=%d cv=%d cls=%u clh=%08x dh=%08x) bl=%d(op=%d s=%d d=%d) z=%d/%d/%d col0=%08x\n",
                         k, toff, ks->clear, kc->vert_count, kc->mt_count,
                         x0, y0, x1, y1, z0, z1,
-                        ks->tex_enable, tphys, ks->tex_fmt, ks->tex_w, ks->tex_h,
+                        v0 ? v0->u : 0.0f, v0 ? v0->v : 0.0f, v0 ? v0->q : 1.0f,
+                        v2 ? v2->u : 0.0f, v2 ? v2->v : 0.0f, v2 ? v2->q : 1.0f,
+                        ks->tex_enable, tphys, ks->tex_fmt, ks->tex_w, ks->tex_h, ks->tex_bw, ks->tex_swizzle,
                         ks->tex_func, ks->tex_alpha, ks->tex_double, ks->tex_clamp_u, ks->tex_clamp_v,
+                        ks->clut_start, kc->clut_hash, kc->data_hash,
                         ks->blend, ks->blend_op, ks->blend_src, ks->blend_dst,
-                        ks->blend_sfix & 0xFFFFFFu, ks->blend_dfix & 0xFFFFFFu,
                         ks->ztest, ks->zwrite, ks->zfunc,
-                        ks->stencil_enable, ks->stencil_func, ks->stencil_ref,
-                        ks->stencil_sfail, ks->stencil_zfail, ks->stencil_zpass,
-                        ks->cull_enable, ks->cull_dir,
                         v0 ? v0->rgba : 0u);
             }
             fclose(df);
