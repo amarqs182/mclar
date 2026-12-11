@@ -4546,6 +4546,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
     uint32_t cur_off = UINT32_MAX;
     int in_pass = 0;
     int fbo_154_needs_clear = 0;
+    int main_self_read_primed = 0;
 
     VkPipeline cur_pipe = VK_NULL_HANDLE;
     VkDescriptorSet cur_ds = VK_NULL_HANDLE;
@@ -4685,9 +4686,15 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
             }
         }
 
-        /* Handle FBO switch, fullscreen clear pass start, or self-read ping-pong! */
+        /* Handle FBO switch, fullscreen clear pass start, or self-read ping-pong!
+         * Coalesce consecutive self-reads on the main 640x480 FBO (e.g. raindrop screen
+         * refraction quads) into a SINGLE ping-pong + copy instead of flushing 640x480
+         * color+depth+stencil to LPDDR3 per raindrop! Keep per-draw ping-pong on PP FBOs
+         * (0x156000 bloom cascade reads the previous pass's downsampled output). */
         int need_switch = (!in_pass || target_off != cur_off || !cur_fbo);
-        int is_self_read = (fbo_src && fbo_src->has_ge_draws && cur_fbo && fbo_src == cur_fbo);
+        if (need_switch) main_self_read_primed = 0;
+        int raw_self_read = (fbo_src && fbo_src->has_ge_draws && cur_fbo && fbo_src == cur_fbo);
+        int is_self_read = raw_self_read && (!main_self_read_primed || cur_fbo->is_pp);
         int need_fbo_read_barrier = (fbo_src && fbo_src->has_ge_draws && fbo_src != cur_fbo &&
                                      fbo_src->color_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
@@ -4700,8 +4707,10 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 cur_fbo = vk_get_fbo(target_off, 1);
                 if (!cur_fbo) continue;
                 cur_off = target_off;
+                main_self_read_primed = 0;
             }
             if (is_self_read) {
+                if (!cur_fbo->is_pp) main_self_read_primed = 1;
                 if (!cur_fbo->scratch_img) {
                     VkImageUsageFlags cusage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                                VK_IMAGE_USAGE_SAMPLED_BIT |

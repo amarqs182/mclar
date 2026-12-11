@@ -359,11 +359,22 @@ void mc3_telemetry_on_guest_frame(double ft_ms, double ge_cpu_ms, double pace_wa
             uint32_t avg_verts = g_guest_frames_sec ? (uint32_t)(g_verts_sum_sec / g_guest_frames_sec) : 0u;
             double buf_ms = (double)g_aud_min_buf_frames * 1000.0 / 44100.0;
             double min_buf_ms = (g_aud_min_buf_sec == UINT32_MAX) ? 0.0 : ((double)g_aud_min_buf_sec * 1000.0 / 44100.0);
+            float soc_temp_c = 0.0f;
+            int soc_cpu_mhz = 0, soc_gpu_mhz = 0;
+            {
+                FILE *tf = fopen("/sys/class/thermal/thermal_zone0/temp", "r");
+                if (tf) { int v = 0; if (fscanf(tf, "%d", &v) == 1) soc_temp_c = (float)v / 1000.0f; fclose(tf); }
+                FILE *cf = fopen("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "r");
+                if (cf) { int v = 0; if (fscanf(cf, "%d", &v) == 1) soc_cpu_mhz = v / 1000; fclose(cf); }
+                FILE *gf = fopen("/sys/class/devfreq/ff400000.gpu/cur_freq", "r");
+                if (gf) { long v = 0; if (fscanf(gf, "%ld", &v) == 1) soc_gpu_mhz = (int)(v / 1000000L); fclose(gf); }
+            }
             fprintf(g_tel_fp,
                     "[SEC] t=%.2fs gfps=%.1f hfps=%.1f ft_avg=%.1fms ft_p95=%.1fms ft_max=%.1fms "
                     "ge=%.1fms gpu=%.1fms tex=%.1fms wait=%.1fms draws=%u verts=%u "
                     "tex_hit=%.1f%% tex_miss=%llu bbox=%llu/%llu aud_ch=%d aud_buf=%.0fms "
-                    "aud_min=%.0fms ur=%llu ov=%llu hle_ur=%llu aud_gap=%.1fms(cb=%.1fms) rss=%.1fMiB\n",
+                    "aud_min=%.0fms ur=%llu ov=%llu hle_ur=%llu aud_gap=%.1fms(cb=%.1fms) rss=%.1fMiB "
+                    "soc=%.1fC/%dMHz/%dMHz\n",
                     (double)(now - g_start_us) / 1000000.0,
                     gfps, hfps, avg_ft, p95, g_ft_max_sec,
                     avg_ge, avg_gpu, avg_tex, avg_pace, avg_draws, avg_verts,
@@ -373,7 +384,8 @@ void mc3_telemetry_on_guest_frame(double ft_ms, double ge_cpu_ms, double pace_wa
                     (unsigned long long)g_aud_underruns_sec,
                     (unsigned long long)g_aud_overruns_total,
                     (unsigned long long)psp_audio_underruns_hle(),
-                    g_aud_max_gap_sec, g_aud_cb_gap_sec_out, read_rss_mib());
+                    g_aud_max_gap_sec, g_aud_cb_gap_sec_out, read_rss_mib(),
+                    soc_temp_c, soc_cpu_mhz, soc_gpu_mhz);
             fflush(g_tel_fp);
         }
 

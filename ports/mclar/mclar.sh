@@ -112,7 +112,7 @@ fi
 # causes audio crackling; BusyBox renice takes priority directly (no -n flag).
 renice 0 $$ >/dev/null 2>&1 || true
 export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-pipewire}"
-export PIPEWIRE_LATENCY="${PIPEWIRE_LATENCY:-512/48000}"
+export PIPEWIRE_LATENCY="${PIPEWIRE_LATENCY:-1024/48000}"
 
 # Run from PORT_ROOT so vk_pipeline_cache.bin is always loaded/saved persistently.
 cd "$PORT_ROOT"
