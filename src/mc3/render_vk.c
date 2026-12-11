@@ -3818,7 +3818,14 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
             return;
         }
         /* 14-slot Multi-Texture + cross-matrix SSBO batching for raw16 GPU T&L!
-         * Packs tex_slot (0..13) into free vk_raw_vert16._npad (offset 19). */
+         * Packs tex_slot (0..13) into free vk_raw_vert16._npad (offset 19).
+         * Small s_rvcache hits (<=256 verts) are cloned into a fresh vbase slice
+         * so they merge into the MT batch without breaking pipelines or corrupting
+         * the cached slot-0 vertices. */
+        int vbase_in_range = (vbase >= prev->raw_vbase && (vbase - prev->raw_vbase) + nverts <= 65535u);
+        int can_clone_hit = (hit && nverts <= 256u &&
+                             g_stage.raw16_vert_count >= prev->raw_vbase &&
+                             (g_stage.raw16_vert_count - prev->raw_vbase) + nverts <= 65535u);
         if (is_raw16 && !st->clear &&
             st->tex_enable && st->tex_addr && st->tex_func == 0 &&
             (st->tex_addr & 0x1FFFFFFFu) >= 0x08000000u &&
@@ -3828,8 +3835,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
             (prev->st.tex_addr & 0x1FFFFFFFu) >= 0x08000000u &&
             prev->raw_lit == raw_lit && prev->prim_topo == topo &&
             prev->raw_first_idx + prev->vert_count == first_idx &&
-            vbase >= prev->raw_vbase &&
-            (vbase - prev->raw_vbase) + nverts <= 65535u &&
+            (vbase_in_range || can_clone_hit) &&
             vk_cmd_non_tex_eq(&prev->st, st)) {
             uint32_t mt_clut_off = UINT32_MAX, mt_clut_len = 0;
             if (has_clut) {
@@ -3876,7 +3882,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
                 vk_fill_mt_slot(&s0, prev);
                 if (vk_mt_slot_eq(&s0, &cs)) {
                     found = 0;
-                } else if (!hit) {
+                } else if (!hit || can_clone_hit) {
                     if (g_stage.mt_count + 2u > g_stage.mt_cap) {
                         uint32_t ncap = g_stage.mt_cap ? g_stage.mt_cap * 2u : 2048u;
                         while (ncap < g_stage.mt_count + 2u) ncap *= 2u;
@@ -3895,7 +3901,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
                 for (uint8_t s = 0; s < prev->mt_count; s++) {
                     if (vk_mt_slot_eq(&g_stage.mt_slots[prev->mt_start + s], &cs)) { found = s; break; }
                 }
-                if (!hit && found < 0 && prev->mt_count < VK_MT_MAX &&
+                if ((!hit || can_clone_hit) && found < 0 && prev->mt_count < VK_MT_MAX &&
                     (uint32_t)prev->mt_start + prev->mt_count == g_stage.mt_count) {
                     if (g_stage.mt_count + 1u > g_stage.mt_cap) {
                         uint32_t ncap = g_stage.mt_cap ? g_stage.mt_cap * 2u : 2048u;
@@ -3909,30 +3915,48 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
                     }
                 }
             }
-            if (found >= 0 && (!hit || found == 0)) {
-                if (found > 0) {
+            if (found >= 0 && (!hit || (found == 0 && vbase_in_range) || can_clone_hit)) {
+                int merge_ok = 1;
+                if (hit && (found > 0 || !vbase_in_range)) {
+                    if (vk_ensure_raw16_verts(&g_stage, nverts)) {
+                        uint32_t new_vbase = g_stage.raw16_vert_count;
+                        memcpy(&g_stage.raw16_verts[new_vbase], &g_stage.raw16_verts[vbase],
+                               (size_t)nverts * sizeof(vk_raw_vert16));
+                        g_stage.raw16_vert_count += nverts;
+                        vbase = new_vbase;
+                        if (found > 0) {
+                            vk_raw_vert16 *dv = &g_stage.raw16_verts[vbase];
+                            int8_t ts8 = (int8_t)found;
+                            for (uint32_t k = 0; k < nverts; k++) dv[k]._npad = ts8;
+                        }
+                    } else {
+                        merge_ok = 0;
+                    }
+                } else if (found > 0) {
                     vk_raw_vert16 *dv = &g_stage.raw16_verts[vbase];
                     int8_t ts8 = (int8_t)found;
                     for (uint32_t k = 0; k < nverts; k++) dv[k]._npad = ts8;
                     s_rvcache[rv_slot].gen = 0u; /* do not reuse non-zero tex_slot verts */
                 }
-                uint32_t vdelta = vbase - prev->raw_vbase;
-                if (vdelta != 0u) {
-                    uint16_t vd16 = (uint16_t)vdelta;
-                    uint32_t k = 0;
+                if (merge_ok) {
+                    uint32_t vdelta = vbase - prev->raw_vbase;
+                    if (vdelta != 0u) {
+                        uint16_t vd16 = (uint16_t)vdelta;
+                        uint32_t k = 0;
 #if defined(__aarch64__)
-                    uint16x8_t vdv = vdupq_n_u16(vd16);
-                    for (; k + 8u <= out_idx_count; k += 8u) {
-                        vst1q_u16(idst + k, vaddq_u16(vld1q_u16(idst + k), vdv));
-                    }
+                        uint16x8_t vdv = vdupq_n_u16(vd16);
+                        for (; k + 8u <= out_idx_count; k += 8u) {
+                            vst1q_u16(idst + k, vaddq_u16(vld1q_u16(idst + k), vdv));
+                        }
 #endif
-                    for (; k < out_idx_count; k++) idst[k] = (uint16_t)(idst[k] + vd16);
+                        for (; k < out_idx_count; k++) idst[k] = (uint16_t)(idst[k] + vd16);
+                    }
+                    prev->vert_count += out_idx_count;
+                    s_last_cmd_ds_gen = g_psp_ge_ds_gen;
+                    s_last_cmd_ds_valid = 1;
+                    if (rp) g_rp_cmd_us += vk_now_us() - rp_t4;
+                    return;
                 }
-                prev->vert_count += out_idx_count;
-                s_last_cmd_ds_gen = g_psp_ge_ds_gen;
-                s_last_cmd_ds_valid = 1;
-                if (rp) g_rp_cmd_us += vk_now_us() - rp_t4;
-                return;
             }
         }
     }
