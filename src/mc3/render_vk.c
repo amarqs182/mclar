@@ -1744,7 +1744,7 @@ static void vk_render_hud(VkCommandBuffer cmd) {
     float sc = (g_swap_extent.height >= 720u) ? 2.0f : 1.0f;
     float px = 8.0f * sc, py = 8.0f * sc, lh = 10.0f * sc;
     float pw = 356.0f * sc, gh = 34.0f * sc;
-    float ph = 6.0f * sc + 5.0f * lh + gh + 10.0f * sc;
+    float ph = 6.0f * sc + 6.0f * lh + gh + 10.0f * sc;
 
     vk_hud_push_rect(verts, &vcnt, px, py, pw, ph, 0.04f, 0.06f, 0.09f, 0.78f);
     vk_hud_push_rect(verts, &vcnt, px, py, pw, 1.0f * sc, 0.25f, 0.65f, 0.90f, 0.80f);
@@ -1786,6 +1786,30 @@ static void vk_render_hud(VkCommandBuffer cmd) {
              (unsigned long long)snap.aud_underruns_total,
              (unsigned long long)snap.aud_overruns_total);
     vk_hud_push_text(verts, &vcnt, tx, ty, sc, ar, ag, ab, 1.0f, line);
+    ty += lh;
+
+    /* 1Hz live SoC thermal & clock readout (zero per-frame overhead) */
+    {
+        static uint64_t s_soc_last_us = 0;
+        static float s_soc_temp_c = 0.0f;
+        static int s_soc_cpu_mhz = 0, s_soc_gpu_mhz = 0;
+        uint64_t now_us = vk_now_us();
+        if (now_us - s_soc_last_us >= 1000000ULL) {
+            s_soc_last_us = now_us;
+            FILE *tf = fopen("/sys/class/thermal/thermal_zone0/temp", "r");
+            if (tf) { int v = 0; if (fscanf(tf, "%d", &v) == 1) s_soc_temp_c = (float)v / 1000.0f; fclose(tf); }
+            FILE *cf = fopen("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "r");
+            if (cf) { int v = 0; if (fscanf(cf, "%d", &v) == 1) s_soc_cpu_mhz = v / 1000; fclose(cf); }
+            FILE *gf = fopen("/sys/class/devfreq/ff400000.gpu/cur_freq", "r");
+            if (gf) { long v = 0; if (fscanf(gf, "%ld", &v) == 1) s_soc_gpu_mhz = (int)(v / 1000000L); fclose(gf); }
+        }
+        float sr = 0.45f, sg = 0.95f, sb = 0.55f;
+        if (s_soc_temp_c >= 80.0f) { sr = 1.0f; sg = 0.30f; sb = 0.30f; }
+        else if (s_soc_temp_c >= 72.0f) { sr = 1.0f; sg = 0.85f; sb = 0.25f; }
+        snprintf(line, sizeof(line), "SOC  TEMP:%4.1fC  CPU:%4dMHz  GPU:%3dMHz  [FN:MENU]",
+                 s_soc_temp_c, s_soc_cpu_mhz, s_soc_gpu_mhz);
+        vk_hud_push_text(verts, &vcnt, tx, ty, sc, sr, sg, sb, 1.0f, line);
+    }
     ty += lh + 2.0f * sc;
 
     float gx = tx, gw = pw - 12.0f * sc;

@@ -90,11 +90,11 @@ fi
 # PSP disc paths (disc0:/..., umd0:) are resolved under <data root>/.
 MC3_DATA="${MC3_DATA:-$PORT_ROOT/data}"
 
-# Prioritize CPU (1.416 GHz performance) and cap GPU at 400 MHz simple_ondemand:
-# Vulkan only uses ~3-4ms of GPU record time per frame, so capping GPU at
-# 400 MHz keeps host FPS 1:1 with guest 30 FPS while saving RK3326 thermal budget.
+# Cap CPU at 1.296 GHz performance (much lower voltage than 1.416 GHz overdrive,
+# ~30% less heat so RK3326 never hits the 85C -> 600-816 MHz thermal throttle cliff)
+# and cap GPU at 480 MHz simple_ondemand.
 if [ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
-    echo 1416000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null || true
+    echo 1296000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null || true
     echo performance > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
     echo simple_ondemand > /sys/class/devfreq/ff400000.gpu/governor 2>/dev/null || true
     echo 480000000 > /sys/class/devfreq/ff400000.gpu/max_freq 2>/dev/null || true
