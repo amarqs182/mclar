@@ -4108,10 +4108,10 @@ static void vk_present(void) {
             last_draw_vb = vb;
         }
         if (should_pace) {
-            /* Global 30.00 FPS software frame limiter (33,333 us, VSync OFF / MAILBOX):
-             * keeps menus, garage, FMVs and 3D races locked to a flat 33.33ms cadence
-             * with zero VSync latency and avoids pre-heating the RK3326 at 50-60 FPS in garage. */
-            const uint64_t target_us = 33333ULL;
+            /* 30.00 FPS software frame limiter (33,333 us, VSync OFF / MAILBOX) for all 3D
+             * scenes (garage, menus >20 draws, races). FMV/2D (<=20 draws) paces at 16.67ms
+             * per vblank so 2-vblank FMVs stay at exact 30.00 FPS instead of 15 FPS. */
+            const uint64_t target_us = (had_draws && frame_draws > 20u) ? 33333ULL : 16667ULL;
             int in_ge_worker = psp_ge_in_worker();
             uint64_t now_us = vk_now_us();
             if (next_present_us == 0) {
