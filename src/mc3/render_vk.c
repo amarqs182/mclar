@@ -226,7 +226,15 @@ typedef struct {
     uint32_t rgba;
     float    u, v;
     int8_t   nx, ny, nz, _npad;
-} vk_raw_vert; /* 28 bytes (SNORM8 normals: -22% GPU bandwidth & CPU copy) */
+} vk_raw_vert; /* 28 bytes (float pos/uv fallback) */
+
+typedef struct {
+    int16_t  x, y, z, _ppad;    /*  8 B: VK_FORMAT_R16G16B16A16_SNORM (zero CPU float conv!) */
+    uint32_t rgba;              /*  4 B: VK_FORMAT_R8G8B8A8_UNORM */
+    uint16_t u, v;              /*  4 B: VK_FORMAT_R16G16_UNORM (zero CPU float conv!) */
+    int8_t   nx, ny, nz, _npad; /*  4 B: VK_FORMAT_R8G8B8A8_SNORM */
+} vk_raw_vert16; /* 20 bytes (-29% GPU bandwidth & CPU copy) */
+_Static_assert(sizeof(vk_raw_vert16) == 20, "vk_raw_vert16 must be 20 bytes");
 
 typedef struct {
     float   mvp[16];
@@ -279,6 +287,7 @@ typedef struct {
     uint32_t       clut_hash;
     uint32_t       data_hash;
     uint8_t        is_raw;
+    uint8_t        is_raw16;
     uint8_t        raw_lit;
     uint16_t       xform_idx;
     uint32_t       raw_vbase;
@@ -290,6 +299,8 @@ typedef struct {
     uint32_t    vert_count, vert_cap;
     vk_raw_vert *raw_verts;
     uint32_t    raw_vert_count, raw_vert_cap;
+    vk_raw_vert16 *raw16_verts;
+    uint32_t    raw16_vert_count, raw16_vert_cap;
     uint16_t   *raw_idxs;
     uint32_t    raw_idx_count, raw_idx_cap;
     vk_raw_ubo *raw_ubos;
@@ -358,6 +369,101 @@ static int              g_mc3_menu_tab     = 0; /* 0=GRAFICOS, 1=AUDIO, 2=LOG/HU
 static int              g_mc3_menu_cur     = 0;
 static uint32_t         g_mc3_menu_toast_frames = 0;
 static char             g_mc3_menu_toast[64] = {0};
+
+/* Zero-float-conversion bare-metal AArch64 inline-ASM unpackers for 20-byte vk_raw_vert16
+ * (SNORM16 pos + UNORM16 uv + UNORM8 rgba + SNORM8 nrm): pure integer loads/stores + prfm! */
+#if defined(__aarch64__)
+static inline void vk_unpack_raw16_p2t2c0_asm(
+    vk_raw_vert16 *dst, const uint8_t *src, uint32_t nverts,
+    uint32_t stride, int po, int to, uint32_t mat_rgba)
+{
+    const uint8_t *sp_pos = src + po;
+    const uint8_t *sp_tex = src + to;
+    uint32_t nrm_z = 0x007F0000u; /* nx=0, ny=0, nz=127, pad=0 */
+    uint64_t str64 = (uint64_t)stride;
+    uint64_t cnt = (uint64_t)nverts;
+    __asm__ volatile(
+        "1:\n\t"
+        "prfm  pldl1keep, [%[sp], #128]\n\t"
+        "ldr   w8, [%[sp]]\n\t"                 /* int16 x, y */
+        "ldrh  w9, [%[sp], #4]\n\t"             /* int16 z, _ppad=0 */
+        "ldr   w10, [%[st]]\n\t"                /* uint16 u, v */
+        "stp   w8, w9, [%[dst], #0]\n\t"        /* dst->x, y, z, _ppad */
+        "stp   %w[rgba], w10, [%[dst], #8]\n\t" /* dst->rgba, u, v */
+        "str   %w[nrm], [%[dst], #16]\n\t"      /* dst->nx, ny, nz, _npad */
+        "add   %[sp], %[sp], %[str]\n\t"
+        "add   %[st], %[st], %[str]\n\t"
+        "add   %[dst], %[dst], #20\n\t"
+        "subs  %[cnt], %[cnt], #1\n\t"
+        "b.ne  1b\n\t"
+        : [dst] "+r"(dst), [sp] "+r"(sp_pos), [st] "+r"(sp_tex), [cnt] "+r"(cnt)
+        : [str] "r"(str64), [rgba] "r"(mat_rgba), [nrm] "r"(nrm_z)
+        : "w8", "w9", "w10", "cc", "memory");
+}
+
+static inline void vk_unpack_raw16_p2t2c0n1_asm(
+    vk_raw_vert16 *dst, const uint8_t *src, uint32_t nverts,
+    uint32_t stride, int po, int to, int no, uint32_t mat_rgba)
+{
+    const uint8_t *sp_pos = src + po;
+    const uint8_t *sp_tex = src + to;
+    const uint8_t *sp_nrm = src + no;
+    uint64_t str64 = (uint64_t)stride;
+    uint64_t cnt = (uint64_t)nverts;
+    __asm__ volatile(
+        "1:\n\t"
+        "prfm  pldl1keep, [%[sp], #128]\n\t"
+        "ldr   w8, [%[sp]]\n\t"
+        "ldrh  w9, [%[sp], #4]\n\t"
+        "ldr   w10, [%[st]]\n\t"
+        "ldrh  w11, [%[sn]]\n\t"
+        "ldrb  w12, [%[sn], #2]\n\t"
+        "orr   w11, w11, w12, lsl #16\n\t"
+        "stp   w8, w9, [%[dst], #0]\n\t"
+        "stp   %w[rgba], w10, [%[dst], #8]\n\t"
+        "str   w11, [%[dst], #16]\n\t"
+        "add   %[sp], %[sp], %[str]\n\t"
+        "add   %[st], %[st], %[str]\n\t"
+        "add   %[sn], %[sn], %[str]\n\t"
+        "add   %[dst], %[dst], #20\n\t"
+        "subs  %[cnt], %[cnt], #1\n\t"
+        "b.ne  1b\n\t"
+        : [dst] "+r"(dst), [sp] "+r"(sp_pos), [st] "+r"(sp_tex), [sn] "+r"(sp_nrm), [cnt] "+r"(cnt)
+        : [str] "r"(str64), [rgba] "r"(mat_rgba)
+        : "w8", "w9", "w10", "w11", "w12", "cc", "memory");
+}
+
+static inline void vk_unpack_raw16_p2t2c7_asm(
+    vk_raw_vert16 *dst, const uint8_t *src, uint32_t nverts,
+    uint32_t stride, int po, int to, int co)
+{
+    const uint8_t *sp_pos = src + po;
+    const uint8_t *sp_tex = src + to;
+    const uint8_t *sp_col = src + co;
+    uint32_t nrm_z = 0x007F0000u;
+    uint64_t str64 = (uint64_t)stride;
+    uint64_t cnt = (uint64_t)nverts;
+    __asm__ volatile(
+        "1:\n\t"
+        "prfm  pldl1keep, [%[sp], #128]\n\t"
+        "ldr   w8, [%[sp]]\n\t"
+        "ldrh  w9, [%[sp], #4]\n\t"
+        "ldr   w10, [%[st]]\n\t"
+        "ldr   w11, [%[sc]]\n\t"
+        "stp   w8, w9, [%[dst], #0]\n\t"
+        "stp   w11, w10, [%[dst], #8]\n\t"
+        "str   %w[nrm], [%[dst], #16]\n\t"
+        "add   %[sp], %[sp], %[str]\n\t"
+        "add   %[st], %[st], %[str]\n\t"
+        "add   %[sc], %[sc], %[str]\n\t"
+        "add   %[dst], %[dst], #20\n\t"
+        "subs  %[cnt], %[cnt], #1\n\t"
+        "b.ne  1b\n\t"
+        : [dst] "+r"(dst), [sp] "+r"(sp_pos), [st] "+r"(sp_tex), [sc] "+r"(sp_col), [cnt] "+r"(cnt)
+        : [str] "r"(str64), [nrm] "r"(nrm_z)
+        : "w8", "w9", "w10", "w11", "cc", "memory");
+}
+#endif
 
 /* Bare-metal AArch64 inline-assembly vertex unpacker for MC3's hottest raw format
  * (pfmt=2 int16x3 pos, tfmt=2 uint16x2 uv, cfmt=0 material color, unlit).
@@ -494,6 +600,9 @@ typedef struct {
     VkBuffer         raw_vbuf;
     VkDeviceMemory   raw_vbuf_mem;
     void            *raw_vbuf_mapped;
+    VkBuffer         raw16_vbuf;
+    VkDeviceMemory   raw16_vbuf_mem;
+    void            *raw16_vbuf_mapped;
     VkBuffer         raw_ibuf;
     VkDeviceMemory   raw_ibuf_mem;
     void            *raw_ibuf_mapped;
@@ -1225,7 +1334,7 @@ static VkPipeline vk_get_pipeline(int sh_id, int blend_en, VkBlendOp bop,
                    ((uint64_t)(bdst & 31) << 13) |
                    ((uint64_t)(cmask & 15) << 18) |
                    ((uint64_t)(is_pp_target ? 1 : 0) << 22) |
-                   ((uint64_t)(raw_mode & 3) << 23);
+                   ((uint64_t)(raw_mode & 7) << 23);
     static uint64_t s_last_pkey = UINT64_MAX;
     static VkPipeline s_last_pipe = VK_NULL_HANDLE;
     if (key == s_last_pkey && s_last_pipe != VK_NULL_HANDLE) return s_last_pipe;
@@ -1242,8 +1351,8 @@ static VkPipeline vk_get_pipeline(int sh_id, int blend_en, VkBlendOp bop,
     memset(stages, 0, sizeof(stages));
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = (raw_mode == 2) ? g_sm_vs_raw_lit :
-                       (raw_mode == 1) ? g_sm_vs_raw_unlit :
+    stages[0].module = (raw_mode == 2 || raw_mode == 4) ? g_sm_vs_raw_lit :
+                       (raw_mode == 1 || raw_mode == 3) ? g_sm_vs_raw_unlit :
                        (is_mt ? g_sm_vs_mt : g_sm_vs_simple);
     stages[0].pName = "main";
     stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1251,8 +1360,11 @@ static VkPipeline vk_get_pipeline(int sh_id, int blend_en, VkBlendOp bop,
     stages[1].module = g_sm_fs[sh_id];
     stages[1].pName = "main";
 
+    uint32_t vstride = (raw_mode >= 3) ? (uint32_t)sizeof(vk_raw_vert16) :
+                       (raw_mode >= 1) ? (uint32_t)sizeof(vk_raw_vert) :
+                                         (uint32_t)sizeof(vk_vert);
     VkVertexInputBindingDescription vbind = {
-        0, raw_mode ? (uint32_t)sizeof(vk_raw_vert) : (uint32_t)sizeof(vk_vert),
+        0, vstride,
         VK_VERTEX_INPUT_RATE_VERTEX
     };
     VkVertexInputAttributeDescription vattr_cpu[4] = {
@@ -1271,7 +1383,14 @@ static VkPipeline vk_get_pipeline(int sh_id, int blend_en, VkBlendOp bop,
     vi.vertexBindingDescriptionCount = 1;
     vi.pVertexBindingDescriptions = &vbind;
     vi.vertexAttributeDescriptionCount = 4;
-    vi.pVertexAttributeDescriptions = raw_mode ? vattr_raw : vattr_cpu;
+    VkVertexInputAttributeDescription vattr_raw16[4] = {
+        { 0, 0, VK_FORMAT_R16G16B16A16_SNORM, 0 },
+        { 1, 0, VK_FORMAT_R8G8B8A8_UNORM,     8 },
+        { 2, 0, VK_FORMAT_R16G16_UNORM,      12 },
+        { 3, 0, VK_FORMAT_R8G8B8A8_SNORM,    16 },
+    };
+    vi.pVertexAttributeDescriptions = (raw_mode >= 3) ? vattr_raw16 :
+                                      (raw_mode >= 1) ? vattr_raw : vattr_cpu;
 
     VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -2004,6 +2123,7 @@ static void vk_stage_push_cmd(uint8_t prim_topo, uint32_t first_vert, uint32_t v
         g_stage.clut_bytes = 0u;
         g_stage.mt_count = 0u;
         g_stage.raw_vert_count = 0u;
+        g_stage.raw16_vert_count = 0u;
         g_stage.raw_idx_count = 0u;
         g_stage.raw_ubo_count = 0u;
     }
@@ -2746,6 +2866,17 @@ static inline uint32_t vk_unpack_col16(uint16_t px, int col_fmt) {
     return (a << 24) | (b << 16) | (g << 8) | r;
 }
 
+static int vk_ensure_raw16_verts(vk_frame_list *fl, uint32_t add) {
+    uint32_t need = fl->raw16_vert_count + add;
+    if (need <= fl->raw16_vert_cap) return 1;
+    uint32_t ncap = fl->raw16_vert_cap ? fl->raw16_vert_cap * 2u : 16384u;
+    while (ncap < need) ncap *= 2u;
+    vk_raw_vert16 *p = (vk_raw_vert16 *)realloc(fl->raw16_verts, (size_t)ncap * sizeof(*p));
+    if (!p) return 0;
+    fl->raw16_verts = p; fl->raw16_vert_cap = ncap;
+    return 1;
+}
+
 static int vk_ensure_raw_verts(vk_frame_list *fl, uint32_t add) {
     uint32_t need = fl->raw_vert_count + add;
     if (need <= fl->raw_vert_cap) return 1;
@@ -2768,14 +2899,35 @@ static int vk_ensure_raw_idxs(vk_frame_list *fl, uint32_t add) {
     return 1;
 }
 
-static void vk_fill_raw_ubo(vk_raw_ubo *u, const psp_xform_state *xf, const psp_draw_state *st, uint32_t vtype) {
+static void vk_fill_raw_ubo(vk_raw_ubo *u, const psp_xform_state *xf, const psp_draw_state *st, uint32_t vtype, int is_raw16) {
     int pfmt = (int)((vtype >> 7) & 3u);
-    float pscale = (pfmt == 1) ? (1.0f / 128.0f) : (pfmt == 2) ? (1.0f / 32768.0f) : 1.0f;
-    memcpy(u->mvp, xf->ndc_mvp, 64);
-    memcpy(u->wv_z, xf->wv_z, 16);
-    u->uv_xform[0] = xf->u_scale; u->uv_xform[1] = xf->u_off;
-    u->uv_xform[2] = xf->v_scale; u->uv_xform[3] = xf->v_off;
-    u->scales_fog[0] = pscale; u->scales_fog[1] = 1.0f; /* SNORM8 normals already in [-1,1] */
+    if (is_raw16) {
+        /* VK_FORMAT_R16G16B16A16_SNORM divides int16 by 32767.0 in HW;
+         * VK_FORMAT_R16G16_UNORM divides uint16 by 65535.0 in HW. */
+#if defined(__aarch64__)
+        vst1q_f32(&u->mvp[0],  vmulq_n_f32(vld1q_f32(&xf->ndc_mvp[0]),  32767.0f));
+        vst1q_f32(&u->mvp[4],  vmulq_n_f32(vld1q_f32(&xf->ndc_mvp[4]),  32767.0f));
+        vst1q_f32(&u->mvp[8],  vmulq_n_f32(vld1q_f32(&xf->ndc_mvp[8]),  32767.0f));
+        vst1q_f32(&u->mvp[12], vld1q_f32(&xf->ndc_mvp[12]));
+#else
+        for (int i = 0; i < 12; i++) u->mvp[i] = xf->ndc_mvp[i] * 32767.0f;
+        for (int i = 12; i < 16; i++) u->mvp[i] = xf->ndc_mvp[i];
+#endif
+        u->wv_z[0] = xf->wv_z[0] * 32767.0f;
+        u->wv_z[1] = xf->wv_z[1] * 32767.0f;
+        u->wv_z[2] = xf->wv_z[2] * 32767.0f;
+        u->wv_z[3] = xf->wv_z[3];
+        u->uv_xform[0] = xf->u_scale * 65535.0f; u->uv_xform[1] = xf->u_off;
+        u->uv_xform[2] = xf->v_scale * 65535.0f; u->uv_xform[3] = xf->v_off;
+        u->scales_fog[0] = 32767.0f / 32768.0f; u->scales_fog[1] = 1.0f;
+    } else {
+        float pscale = (pfmt == 1) ? (1.0f / 128.0f) : (pfmt == 2) ? (1.0f / 32768.0f) : 1.0f;
+        memcpy(u->mvp, xf->ndc_mvp, 64);
+        memcpy(u->wv_z, xf->wv_z, 16);
+        u->uv_xform[0] = xf->u_scale; u->uv_xform[1] = xf->u_off;
+        u->uv_xform[2] = xf->v_scale; u->uv_xform[3] = xf->v_off;
+        u->scales_fog[0] = pscale; u->scales_fog[1] = 1.0f; /* SNORM8 normals already in [-1,1] */
+    }
     u->scales_fog[2] = st->fog_far; u->scales_fog[3] = st->fog_dist;
     u->modes[0] = (g_mc3_cfg.fog_en && !st->clear && st->fog_enable) ? 1 : 0;
     u->modes[1] = xf->tex_map_mode;
@@ -2911,6 +3063,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
     int cfmt = (int)((vtype >> 2) & 7u);
     int tfmt = (int)(vtype & 3u);
     int nfmt = (int)((vtype >> 5) & 3u);
+    const int is_raw16 = (pfmt == 2 && (tfmt == 2 || tfmt == 0)) ? 1 : 0;
 
     /* 16-slot raw vertex cache with content fingerprint: unpack each shared static
      * vertex buffer only once per frame, while never returning stale data if the
@@ -2920,9 +3073,10 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
         const void *vdata;
         uint32_t    nverts, vtype, mat, vbase, fp0, fp1;
         int         stride;
+        uint8_t     is_raw16;
     } s_rvcache[VK_RAW_VCACHE_SLOTS];
     static int s_rvcache_next = 0;
-    if (g_stage.raw_vert_count == 0u) {
+    if (g_stage.raw_vert_count == 0u && g_stage.raw16_vert_count == 0u) {
         memset(s_rvcache, 0, sizeof(s_rvcache));
         s_rvcache_next = 0;
     }
@@ -2938,7 +3092,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
     for (int ci = 0; ci < VK_RAW_VCACHE_SLOTS; ci++) {
         if (s_rvcache[ci].vdata == vdata && s_rvcache[ci].nverts >= nverts &&
             s_rvcache[ci].vtype == vtype && s_rvcache[ci].stride == stride &&
-            s_rvcache[ci].mat == mat_key &&
+            s_rvcache[ci].mat == mat_key && s_rvcache[ci].is_raw16 == (uint8_t)is_raw16 &&
             s_rvcache[ci].fp0 == fp0 && s_rvcache[ci].fp1 == fp1) {
             vbase = s_rvcache[ci].vbase;
             hit = 1;
@@ -2946,128 +3100,169 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
         }
     }
     if (!hit) {
-        if (!vk_ensure_raw_verts(&g_stage, nverts)) return;
-        vbase = g_stage.raw_vert_count;
-        vk_raw_vert *dst = &g_stage.raw_verts[vbase];
         const uint8_t *src_base = (const uint8_t *)vdata;
         const int need_nrm = (xf->lt_enable || xf->tex_map_mode == 2 ||
                               (xf->tex_map_mode == 1 && xf->tex_proj_mode >= 2)) ? 1 : 0;
         const uint32_t mat_rgba = xf->material;
 
-        /* Specialized bare-metal AArch64 inline-ASM NEON fast-paths (zero stack spills!) */
-        if (pfmt == 2 && tfmt == 2 && cfmt == 0 && !need_nrm) {
+        if (is_raw16) {
+            if (!vk_ensure_raw16_verts(&g_stage, nverts)) return;
+            vbase = g_stage.raw16_vert_count;
+            vk_raw_vert16 *dst16 = &g_stage.raw16_verts[vbase];
+
+            if (tfmt == 2 && cfmt == 0 && !need_nrm) {
 #if defined(__aarch64__)
-            vk_unpack_raw_p2t2c0_neon_asm(dst, src_base, nverts, (uint32_t)stride, po, to, mat_rgba);
+                vk_unpack_raw16_p2t2c0_asm(dst16, src_base, nverts, (uint32_t)stride, po, to, mat_rgba);
 #else
-            for (uint32_t k = 0; k < nverts; k++) {
-                const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
-                int16_t pq[3]; uint16_t tq[2];
-                memcpy(pq, vp + po, 6);
-                memcpy(tq, vp + to, 4);
-                dst[k].x = (float)pq[0]; dst[k].y = (float)pq[1]; dst[k].z = (float)pq[2];
-                dst[k].rgba = mat_rgba;
-                dst[k].u = (float)tq[0]; dst[k].v = (float)tq[1];
-                dst[k].nx = 0; dst[k].ny = 0; dst[k].nz = 127; dst[k]._npad = 0;
-            }
+                for (uint32_t k = 0; k < nverts; k++) {
+                    const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
+                    memcpy(&dst16[k].x, vp + po, 6); dst16[k]._ppad = 0;
+                    dst16[k].rgba = mat_rgba;
+                    memcpy(&dst16[k].u, vp + to, 4);
+                    dst16[k].nx = 0; dst16[k].ny = 0; dst16[k].nz = 127; dst16[k]._npad = 0;
+                }
 #endif
-        } else if (pfmt == 2 && tfmt == 2 && cfmt == 0 && nfmt == 1) {
+            } else if (tfmt == 2 && cfmt == 0 && nfmt == 1) {
 #if defined(__aarch64__)
-            vk_unpack_raw_p2t2c0n1_neon_asm(dst, src_base, nverts, (uint32_t)stride, po, to, no, mat_rgba);
+                vk_unpack_raw16_p2t2c0n1_asm(dst16, src_base, nverts, (uint32_t)stride, po, to, no, mat_rgba);
 #else
-            for (uint32_t k = 0; k < nverts; k++) {
-                const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
-                int16_t pq[3]; uint16_t tq[2];
-                memcpy(pq, vp + po, 6);
-                memcpy(tq, vp + to, 4);
-                const int8_t *nq = (const int8_t *)(vp + no);
-                dst[k].x = (float)pq[0]; dst[k].y = (float)pq[1]; dst[k].z = (float)pq[2];
-                dst[k].rgba = mat_rgba;
-                dst[k].u = (float)tq[0]; dst[k].v = (float)tq[1];
-                dst[k].nx = nq[0]; dst[k].ny = nq[1]; dst[k].nz = nq[2]; dst[k]._npad = 0;
-            }
+                for (uint32_t k = 0; k < nverts; k++) {
+                    const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
+                    memcpy(&dst16[k].x, vp + po, 6); dst16[k]._ppad = 0;
+                    dst16[k].rgba = mat_rgba;
+                    memcpy(&dst16[k].u, vp + to, 4);
+                    const int8_t *nq = (const int8_t *)(vp + no);
+                    dst16[k].nx = nq[0]; dst16[k].ny = nq[1]; dst16[k].nz = nq[2]; dst16[k]._npad = 0;
+                }
 #endif
-        } else if (pfmt == 2 && tfmt == 2 && cfmt == 7 && !need_nrm) {
-            for (uint32_t k = 0; k < nverts; k++) {
-                const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
-                int16_t pq[3]; uint16_t tq[2];
-                memcpy(pq, vp + po, 6);
-                memcpy(tq, vp + to, 4);
-                memcpy(&dst[k].rgba, vp + co, 4);
-                dst[k].x = (float)pq[0]; dst[k].y = (float)pq[1]; dst[k].z = (float)pq[2];
-                dst[k].u = (float)tq[0]; dst[k].v = (float)tq[1];
-                dst[k].nx = 0; dst[k].ny = 0; dst[k].nz = 127; dst[k]._npad = 0;
+            } else if (tfmt == 2 && cfmt == 7 && !need_nrm) {
+#if defined(__aarch64__)
+                vk_unpack_raw16_p2t2c7_asm(dst16, src_base, nverts, (uint32_t)stride, po, to, co);
+#else
+                for (uint32_t k = 0; k < nverts; k++) {
+                    const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
+                    memcpy(&dst16[k].x, vp + po, 6); dst16[k]._ppad = 0;
+                    memcpy(&dst16[k].rgba, vp + co, 4);
+                    memcpy(&dst16[k].u, vp + to, 4);
+                    dst16[k].nx = 0; dst16[k].ny = 0; dst16[k].nz = 127; dst16[k]._npad = 0;
+                }
+#endif
+            } else {
+                for (uint32_t k = 0; k < nverts; k++) {
+                    const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
+                    memcpy(&dst16[k].x, vp + po, 6); dst16[k]._ppad = 0;
+                    if (cfmt == 7) {
+                        memcpy(&dst16[k].rgba, vp + co, 4);
+                    } else if (cfmt >= 4 && cfmt <= 6) {
+                        uint16_t px16; memcpy(&px16, vp + co, 2);
+                        dst16[k].rgba = vk_unpack_col16(px16, cfmt);
+                    } else {
+                        dst16[k].rgba = mat_rgba;
+                    }
+                    if (tfmt == 2) {
+                        memcpy(&dst16[k].u, vp + to, 4);
+                    } else {
+                        dst16[k].u = 0; dst16[k].v = 0;
+                    }
+                    if (!need_nrm || nfmt == 0) {
+                        dst16[k].nx = 0; dst16[k].ny = 0; dst16[k].nz = 127; dst16[k]._npad = 0;
+                    } else if (nfmt == 1) {
+                        const int8_t *q = (const int8_t *)(vp + no);
+                        dst16[k].nx = q[0]; dst16[k].ny = q[1]; dst16[k].nz = q[2]; dst16[k]._npad = 0;
+                    } else if (nfmt == 2) {
+                        int16_t q[3]; memcpy(q, vp + no, 6);
+                        dst16[k].nx = (int8_t)(q[0] >> 8);
+                        dst16[k].ny = (int8_t)(q[1] >> 8);
+                        dst16[k].nz = (int8_t)(q[2] >> 8);
+                        dst16[k]._npad = 0;
+                    } else {
+                        float q[3]; memcpy(q, vp + no, 12);
+                        float fx = q[0] * 127.0f, fy = q[1] * 127.0f, fz = q[2] * 127.0f;
+                        dst16[k].nx = (int8_t)(fx < -127.0f ? -127.0f : (fx > 127.0f ? 127.0f : fx));
+                        dst16[k].ny = (int8_t)(fy < -127.0f ? -127.0f : (fy > 127.0f ? 127.0f : fy));
+                        dst16[k].nz = (int8_t)(fz < -127.0f ? -127.0f : (fz > 127.0f ? 127.0f : fz));
+                        dst16[k]._npad = 0;
+                    }
+                }
             }
-        } else if (pfmt == 3 && tfmt == 3 && cfmt == 0 && !need_nrm) {
-            for (uint32_t k = 0; k < nverts; k++) {
-                const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
-                float pq[3], tq[2];
-                memcpy(pq, vp + po, 12);
-                memcpy(tq, vp + to, 8);
-                dst[k].x = pq[0]; dst[k].y = pq[1]; dst[k].z = pq[2];
-                dst[k].rgba = mat_rgba;
-                dst[k].u = tq[0]; dst[k].v = tq[1];
-                dst[k].nx = 0; dst[k].ny = 0; dst[k].nz = 127; dst[k]._npad = 0;
-            }
+            g_stage.raw16_vert_count += nverts;
         } else {
-            for (uint32_t k = 0; k < nverts; k++) {
-                const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
-                float px, py, pz;
-                if (pfmt == 1) {
-                    const int8_t *q = (const int8_t *)(vp + po);
-                    px = (float)q[0]; py = (float)q[1]; pz = (float)q[2];
-                } else if (pfmt == 2) {
-                    int16_t q[3]; memcpy(q, vp + po, 6);
-                    px = (float)q[0]; py = (float)q[1]; pz = (float)q[2];
-                } else {
-                    float q[3]; memcpy(q, vp + po, 12);
-                    px = q[0]; py = q[1]; pz = q[2];
-                }
-                dst[k].x = px; dst[k].y = py; dst[k].z = pz;
+            if (!vk_ensure_raw_verts(&g_stage, nverts)) return;
+            vbase = g_stage.raw_vert_count;
+            vk_raw_vert *dst = &g_stage.raw_verts[vbase];
 
-                if (cfmt == 7) {
-                    memcpy(&dst[k].rgba, vp + co, 4);
-                } else if (cfmt >= 4 && cfmt <= 6) {
-                    uint16_t px16; memcpy(&px16, vp + co, 2);
-                    dst[k].rgba = vk_unpack_col16(px16, cfmt);
-                } else {
+            if (pfmt == 3 && tfmt == 3 && cfmt == 0 && !need_nrm) {
+                for (uint32_t k = 0; k < nverts; k++) {
+                    const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
+                    float pq[3], tq[2];
+                    memcpy(pq, vp + po, 12);
+                    memcpy(tq, vp + to, 8);
+                    dst[k].x = pq[0]; dst[k].y = pq[1]; dst[k].z = pq[2];
                     dst[k].rgba = mat_rgba;
-                }
-
-                if (tfmt == 1) {
-                    const uint8_t *q = vp + to;
-                    dst[k].u = (float)q[0]; dst[k].v = (float)q[1];
-                } else if (tfmt == 2) {
-                    uint16_t q[2]; memcpy(q, vp + to, 4);
-                    dst[k].u = (float)q[0]; dst[k].v = (float)q[1];
-                } else if (tfmt == 3) {
-                    float q[2]; memcpy(q, vp + to, 8);
-                    dst[k].u = q[0]; dst[k].v = q[1];
-                } else {
-                    dst[k].u = 0.0f; dst[k].v = 0.0f;
-                }
-
-                if (!need_nrm || nfmt == 0) {
+                    dst[k].u = tq[0]; dst[k].v = tq[1];
                     dst[k].nx = 0; dst[k].ny = 0; dst[k].nz = 127; dst[k]._npad = 0;
-                } else if (nfmt == 1) {
-                    const int8_t *q = (const int8_t *)(vp + no);
-                    dst[k].nx = q[0]; dst[k].ny = q[1]; dst[k].nz = q[2]; dst[k]._npad = 0;
-                } else if (nfmt == 2) {
-                    int16_t q[3]; memcpy(q, vp + no, 6);
-                    dst[k].nx = (int8_t)(q[0] >> 8);
-                    dst[k].ny = (int8_t)(q[1] >> 8);
-                    dst[k].nz = (int8_t)(q[2] >> 8);
-                    dst[k]._npad = 0;
-                } else {
-                    float q[3]; memcpy(q, vp + no, 12);
-                    float fx = q[0] * 127.0f, fy = q[1] * 127.0f, fz = q[2] * 127.0f;
-                    dst[k].nx = (int8_t)(fx < -127.0f ? -127.0f : (fx > 127.0f ? 127.0f : fx));
-                    dst[k].ny = (int8_t)(fy < -127.0f ? -127.0f : (fy > 127.0f ? 127.0f : fy));
-                    dst[k].nz = (int8_t)(fz < -127.0f ? -127.0f : (fz > 127.0f ? 127.0f : fz));
-                    dst[k]._npad = 0;
+                }
+            } else {
+                for (uint32_t k = 0; k < nverts; k++) {
+                    const uint8_t *vp = src_base + (size_t)k * (uint32_t)stride;
+                    float px, py, pz;
+                    if (pfmt == 1) {
+                        const int8_t *q = (const int8_t *)(vp + po);
+                        px = (float)q[0]; py = (float)q[1]; pz = (float)q[2];
+                    } else if (pfmt == 2) {
+                        int16_t q[3]; memcpy(q, vp + po, 6);
+                        px = (float)q[0]; py = (float)q[1]; pz = (float)q[2];
+                    } else {
+                        float q[3]; memcpy(q, vp + po, 12);
+                        px = q[0]; py = q[1]; pz = q[2];
+                    }
+                    dst[k].x = px; dst[k].y = py; dst[k].z = pz;
+
+                    if (cfmt == 7) {
+                        memcpy(&dst[k].rgba, vp + co, 4);
+                    } else if (cfmt >= 4 && cfmt <= 6) {
+                        uint16_t px16; memcpy(&px16, vp + co, 2);
+                        dst[k].rgba = vk_unpack_col16(px16, cfmt);
+                    } else {
+                        dst[k].rgba = mat_rgba;
+                    }
+
+                    if (tfmt == 1) {
+                        const uint8_t *q = vp + to;
+                        dst[k].u = (float)q[0]; dst[k].v = (float)q[1];
+                    } else if (tfmt == 2) {
+                        uint16_t q[2]; memcpy(q, vp + to, 4);
+                        dst[k].u = (float)q[0]; dst[k].v = (float)q[1];
+                    } else if (tfmt == 3) {
+                        float q[2]; memcpy(q, vp + to, 8);
+                        dst[k].u = q[0]; dst[k].v = q[1];
+                    } else {
+                        dst[k].u = 0.0f; dst[k].v = 0.0f;
+                    }
+
+                    if (!need_nrm || nfmt == 0) {
+                        dst[k].nx = 0; dst[k].ny = 0; dst[k].nz = 127; dst[k]._npad = 0;
+                    } else if (nfmt == 1) {
+                        const int8_t *q = (const int8_t *)(vp + no);
+                        dst[k].nx = q[0]; dst[k].ny = q[1]; dst[k].nz = q[2]; dst[k]._npad = 0;
+                    } else if (nfmt == 2) {
+                        int16_t q[3]; memcpy(q, vp + no, 6);
+                        dst[k].nx = (int8_t)(q[0] >> 8);
+                        dst[k].ny = (int8_t)(q[1] >> 8);
+                        dst[k].nz = (int8_t)(q[2] >> 8);
+                        dst[k]._npad = 0;
+                    } else {
+                        float q[3]; memcpy(q, vp + no, 12);
+                        float fx = q[0] * 127.0f, fy = q[1] * 127.0f, fz = q[2] * 127.0f;
+                        dst[k].nx = (int8_t)(fx < -127.0f ? -127.0f : (fx > 127.0f ? 127.0f : fx));
+                        dst[k].ny = (int8_t)(fy < -127.0f ? -127.0f : (fy > 127.0f ? 127.0f : fy));
+                        dst[k].nz = (int8_t)(fz < -127.0f ? -127.0f : (fz > 127.0f ? 127.0f : fz));
+                        dst[k]._npad = 0;
+                    }
                 }
             }
+            g_stage.raw_vert_count += nverts;
         }
-        g_stage.raw_vert_count += nverts;
         s_rvcache[s_rvcache_next].vdata = vdata;
         s_rvcache[s_rvcache_next].nverts = nverts;
         s_rvcache[s_rvcache_next].vtype = vtype;
@@ -3076,6 +3271,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
         s_rvcache[s_rvcache_next].vbase = vbase;
         s_rvcache[s_rvcache_next].fp0 = fp0;
         s_rvcache[s_rvcache_next].fp1 = fp1;
+        s_rvcache[s_rvcache_next].is_raw16 = (uint8_t)is_raw16;
         s_rvcache_next = (s_rvcache_next + 1) % VK_RAW_VCACHE_SLOTS;
     }
 
@@ -3127,26 +3323,35 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
 
     /* Pack & deduplicate UBO with zero-copy unlit fast-path */
     static uint16_t s_last_raw_xidx = 0;
+    static float    s_last_raw_mvp[16];
+    static float    s_last_raw_wvz[4];
+    static uint8_t  s_last_raw_is16 = 0;
+    static uint8_t  s_last_raw_valid = 0;
+    if (g_stage.raw_ubo_count == 0u) s_last_raw_valid = 0;
     uint16_t xidx = 0;
     int ubo_found = 0;
-    if (!xf->lt_enable && xf->tex_map_mode == 0 && g_stage.raw_ubo_count > 0u &&
+    if (!xf->lt_enable && xf->tex_map_mode == 0 && s_last_raw_valid &&
+        s_last_raw_is16 == (uint8_t)is_raw16 &&
         s_last_raw_xidx < g_stage.raw_ubo_count) {
         const vk_raw_ubo *lu = &g_stage.raw_ubos[s_last_raw_xidx];
         int fog_m = (g_mc3_cfg.fog_en && !st->clear && st->fog_enable) ? 1 : 0;
-        float pscale = (pfmt == 1) ? (1.0f / 128.0f) : (pfmt == 2) ? (1.0f / 32768.0f) : 1.0f;
+        float pscale = is_raw16 ? (32767.0f / 32768.0f) :
+                       (pfmt == 1) ? (1.0f / 128.0f) : (pfmt == 2) ? (1.0f / 32768.0f) : 1.0f;
+        float us = is_raw16 ? (xf->u_scale * 65535.0f) : xf->u_scale;
+        float vs = is_raw16 ? (xf->v_scale * 65535.0f) : xf->v_scale;
         if (lu->modes[1] == 0 && lu->modes[0] == fog_m && lu->scales_fog[0] == pscale &&
-            lu->uv_xform[0] == xf->u_scale && lu->uv_xform[1] == xf->u_off &&
-            lu->uv_xform[2] == xf->v_scale && lu->uv_xform[3] == xf->v_off &&
-            memcmp(lu->mvp, xf->ndc_mvp, 64) == 0 &&
+            lu->uv_xform[0] == us && lu->uv_xform[1] == xf->u_off &&
+            lu->uv_xform[2] == vs && lu->uv_xform[3] == xf->v_off &&
+            memcmp(s_last_raw_mvp, xf->ndc_mvp, 64) == 0 &&
             (!fog_m || (lu->scales_fog[2] == st->fog_far && lu->scales_fog[3] == st->fog_dist &&
-                        memcmp(lu->wv_z, xf->wv_z, 16) == 0))) {
+                        memcmp(s_last_raw_wvz, xf->wv_z, 16) == 0))) {
             xidx = s_last_raw_xidx;
             ubo_found = 1;
         }
     }
     if (!ubo_found) {
         vk_raw_ubo ubo_tmp;
-        vk_fill_raw_ubo(&ubo_tmp, xf, st, vtype);
+        vk_fill_raw_ubo(&ubo_tmp, xf, st, vtype, is_raw16);
         const size_t ubo_cmp_sz = xf->lt_enable ? sizeof(vk_raw_ubo) : offsetof(vk_raw_ubo, mat_emis);
         uint32_t ubo_scan = g_stage.raw_ubo_count < 4u ? g_stage.raw_ubo_count : 4u;
         for (uint32_t ui = 1u; ui <= ubo_scan; ui++) {
@@ -3175,6 +3380,14 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
             }
         }
         s_last_raw_xidx = xidx;
+        if (!xf->lt_enable && xf->tex_map_mode == 0) {
+            memcpy(s_last_raw_mvp, xf->ndc_mvp, 64);
+            memcpy(s_last_raw_wvz, xf->wv_z, 16);
+            s_last_raw_is16 = (uint8_t)is_raw16;
+            s_last_raw_valid = 1;
+        } else {
+            s_last_raw_valid = 0;
+        }
     }
 
     /* Per-frame texture hash cache (avoids re-reading/hashing the same RAM texture 20x/frame) */
@@ -3249,6 +3462,7 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
     tmp.clut_hash = cmd_clut_hash;
     tmp.data_hash = cmd_data_hash;
     tmp.is_raw = 1;
+    tmp.is_raw16 = (uint8_t)is_raw16;
     tmp.raw_lit = xf->lt_enable ? 1 : 0;
     tmp.xform_idx = xidx;
     tmp.raw_vbase = vbase;
@@ -3256,7 +3470,8 @@ static void vk_draw_raw(int prim, const void *vdata, const void *idata,
 
     if (g_mc3_cfg.draw_merge_en && g_stage.cmd_count > 0u) {
         vk_cmd *prev = &g_stage.cmds[g_stage.cmd_count - 1u];
-        if (prev->is_raw && vbase >= prev->raw_vbase &&
+        if (prev->is_raw && prev->is_raw16 == tmp.is_raw16 &&
+            vbase >= prev->raw_vbase &&
             (vbase - prev->raw_vbase) + nverts <= 65535u &&
             prev->xform_idx == xidx &&
             prev->raw_lit == tmp.raw_lit && prev->prim_topo == topo &&
@@ -3324,7 +3539,7 @@ static void vk_present(void) {
     uint32_t disp_addr = psp_display_framebuffer();
     uint32_t fb_addr = disp_addr ? disp_addr : g_fb_addr;
     uint32_t frame_draws = g_stage.cmd_count;
-    uint32_t frame_verts = g_stage.vert_count + g_stage.raw_vert_count;
+    uint32_t frame_verts = g_stage.vert_count + g_stage.raw_vert_count + g_stage.raw16_vert_count;
 
     if (g_stage.cmd_count > 0) {
         g_ever_had_ge_draws = 1;
@@ -3347,6 +3562,7 @@ static void vk_present(void) {
         g_stage.clut_bytes = 0;
         g_stage.mt_count = 0;
         g_stage.raw_vert_count = 0;
+        g_stage.raw16_vert_count = 0;
         g_stage.raw_idx_count = 0;
         g_stage.raw_ubo_count = 0;
     } else if (!g_ever_had_ge_draws) {
@@ -3555,6 +3771,9 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
     uint32_t rvbytes = fl->raw_vert_count * (uint32_t)sizeof(vk_raw_vert);
     if (rvbytes > VK_RAW_VBUF_BYTES) rvbytes = VK_RAW_VBUF_BYTES;
     if (rvbytes > 0) memcpy(fr->raw_vbuf_mapped, fl->raw_verts, rvbytes);
+    uint32_t rv16bytes = fl->raw16_vert_count * (uint32_t)sizeof(vk_raw_vert16);
+    if (rv16bytes > VK_RAW_VBUF_BYTES) rv16bytes = VK_RAW_VBUF_BYTES;
+    if (rv16bytes > 0) memcpy(fr->raw16_vbuf_mapped, fl->raw16_verts, rv16bytes);
     uint32_t ribytes = fl->raw_idx_count * (uint32_t)sizeof(uint16_t);
     if (ribytes > VK_RAW_IBUF_BYTES) ribytes = VK_RAW_IBUF_BYTES;
     if (ribytes > 0) memcpy(fr->raw_ibuf_mapped, fl->raw_idxs, ribytes);
@@ -4068,7 +4287,7 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                     ((st->mask_alpha != 0xFFu) ? 8u : 0u);
         }
 
-        int raw_mode = c->is_raw ? (c->raw_lit ? 2 : 1) : 0;
+        int raw_mode = c->is_raw ? (c->is_raw16 ? (c->raw_lit ? 4 : 3) : (c->raw_lit ? 2 : 1)) : 0;
         VkPipeline pipe = vk_get_pipeline(sh_id, blend_en, bop, bsrc, bdst, cmask, 0, raw_mode);
         if (!pipe) continue;
         if (pipe != cur_pipe) {
@@ -4230,10 +4449,14 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
         }
 
         if (c->is_raw) {
-            if (cur_vb_raw != 1) {
-                p_vkCmdBindVertexBuffers(cmd, 0, 1, &fr->raw_vbuf, &vb_off);
-                p_vkCmdBindIndexBuffer(cmd, fr->raw_ibuf, 0, VK_INDEX_TYPE_UINT16);
-                cur_vb_raw = 1;
+            int want_vb = c->is_raw16 ? 2 : 1;
+            if (cur_vb_raw != want_vb) {
+                VkBuffer vb = c->is_raw16 ? fr->raw16_vbuf : fr->raw_vbuf;
+                p_vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vb_off);
+                if (cur_vb_raw == 0) {
+                    p_vkCmdBindIndexBuffer(cmd, fr->raw_ibuf, 0, VK_INDEX_TYPE_UINT16);
+                }
+                cur_vb_raw = want_vb;
             }
             p_vkCmdDrawIndexed(cmd, c->vert_count, 1, c->raw_first_idx, (int32_t)c->raw_vbase, 0);
         } else {
@@ -4407,6 +4630,8 @@ static void vk_shutdown(void) {
             if (g_frames[i].vbuf_mem) p_vkFreeMemory(g_dev, g_frames[i].vbuf_mem, NULL);
             if (g_frames[i].raw_vbuf) p_vkDestroyBuffer(g_dev, g_frames[i].raw_vbuf, NULL);
             if (g_frames[i].raw_vbuf_mem) p_vkFreeMemory(g_dev, g_frames[i].raw_vbuf_mem, NULL);
+            if (g_frames[i].raw16_vbuf) p_vkDestroyBuffer(g_dev, g_frames[i].raw16_vbuf, NULL);
+            if (g_frames[i].raw16_vbuf_mem) p_vkFreeMemory(g_dev, g_frames[i].raw16_vbuf_mem, NULL);
             if (g_frames[i].raw_ibuf) p_vkDestroyBuffer(g_dev, g_frames[i].raw_ibuf, NULL);
             if (g_frames[i].raw_ibuf_mem) p_vkFreeMemory(g_dev, g_frames[i].raw_ibuf_mem, NULL);
             if (g_frames[i].raw_ubuf) p_vkDestroyBuffer(g_dev, g_frames[i].raw_ubuf, NULL);
@@ -4726,7 +4951,7 @@ static int vk_init(int w, int h) {
         vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0xF, 0, 0);
         vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, 0xF, 0, 0);
         if (sh != VK_SH_MT && sh != VK_SH_ATEST_MT) {
-            for (int rm = 1; rm <= 2; rm++) {
+            for (int rm = 1; rm <= 4; rm++) {
                 vk_get_pipeline(sh, 0, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 0xF, 0, rm);
                 vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0xF, 0, rm);
                 vk_get_pipeline(sh, 1, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, 0xF, 0, rm);
@@ -4782,6 +5007,16 @@ static int vk_init(int w, int h) {
             p_vkAllocateMemory(g_dev, &mai, NULL, &fr->raw_vbuf_mem);
             p_vkBindBufferMemory(g_dev, fr->raw_vbuf, fr->raw_vbuf_mem, 0);
             p_vkMapMemory(g_dev, fr->raw_vbuf_mem, 0, VK_RAW_VBUF_BYTES, 0, &fr->raw_vbuf_mapped);
+
+            rbci.size = VK_RAW_VBUF_BYTES; rbci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+            p_vkCreateBuffer(g_dev, &rbci, NULL, &fr->raw16_vbuf);
+            p_vkGetBufferMemoryRequirements(g_dev, fr->raw16_vbuf, &req);
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = vk_find_mem_type(req.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            p_vkAllocateMemory(g_dev, &mai, NULL, &fr->raw16_vbuf_mem);
+            p_vkBindBufferMemory(g_dev, fr->raw16_vbuf, fr->raw16_vbuf_mem, 0);
+            p_vkMapMemory(g_dev, fr->raw16_vbuf_mem, 0, VK_RAW_VBUF_BYTES, 0, &fr->raw16_vbuf_mapped);
 
             rbci.size = VK_RAW_IBUF_BYTES; rbci.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
             p_vkCreateBuffer(g_dev, &rbci, NULL, &fr->raw_ibuf);
