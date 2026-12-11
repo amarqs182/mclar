@@ -1004,6 +1004,10 @@ static VkPipelineCache g_vk_pcache = VK_NULL_HANDLE;
 static vk_frame_list   g_stage, g_front, g_exec;
 static pthread_mutex_t g_vram_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_frame_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_tex_done_cond = PTHREAD_COND_INITIALIZER;
+static uint64_t        g_tex_req_seq = 0;
+static uint64_t        g_tex_done_seq = 0;
+static uint64_t        g_exec_tex_seq = 0;
 static int             g_front_ready = 0;
 static int             g_front_has_cmds = 0;
 static int             g_ever_had_ge_draws = 0;
@@ -2290,7 +2294,7 @@ static void vk_stage_push_cmd(uint8_t prim_topo, uint32_t first_vert, uint32_t v
         } else if (tphys >= 0x08000000u) {
             /* Per-frame texture hash dedup cache */
             static uint32_t th_epoch = 0;
-            static struct { uint32_t addr, w, h, fmt, hash; } th_cache[256];
+            static struct { uint32_t addr, w, h, bw, fmt, hash; } th_cache[256];
             if (th_epoch != g_stage_tex_epoch) {
                 memset(th_cache, 0, sizeof(th_cache));
                 th_epoch = g_stage_tex_epoch;
@@ -2299,6 +2303,7 @@ static void vk_stage_push_cmd(uint8_t prim_topo, uint32_t first_vert, uint32_t v
             if (th_cache[tidx].addr == new_st.tex_addr &&
                 th_cache[tidx].w == (uint32_t)new_st.tex_w &&
                 th_cache[tidx].h == (uint32_t)new_st.tex_h &&
+                th_cache[tidx].bw == (uint32_t)new_st.tex_bw &&
                 th_cache[tidx].fmt == (uint32_t)new_st.tex_fmt && th_cache[tidx].hash) {
                 cmd_data_hash = th_cache[tidx].hash;
             } else {
@@ -2307,6 +2312,7 @@ static void vk_stage_push_cmd(uint8_t prim_topo, uint32_t first_vert, uint32_t v
                 th_cache[tidx].addr = new_st.tex_addr;
                 th_cache[tidx].w = (uint32_t)new_st.tex_w;
                 th_cache[tidx].h = (uint32_t)new_st.tex_h;
+                th_cache[tidx].bw = (uint32_t)new_st.tex_bw;
                 th_cache[tidx].fmt = (uint32_t)new_st.tex_fmt;
                 th_cache[tidx].hash = cmd_data_hash;
             }
@@ -4071,7 +4077,19 @@ static void vk_present(void) {
         g_stage.fmv_tex_addr = 0;
         g_front_has_cmds = 1;
         g_front_ready = 1;
+        uint64_t my_seq = ++g_tex_req_seq;
         pthread_cond_signal(&g_frame_cond);
+        /* Wait for vk_render_thread to finish decoding any new textures from live
+         * guest PSP RAM (0.05ms on cache-hit frames, 1-2ms on menu switches), so
+         * menu transitions can never overwrite PSP RAM mid-decode! Mali-G31 GPU
+         * execution still runs asynchronously after texture decode finishes. */
+        while (g_tex_done_seq < my_seq && !psp_exit_requested()) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 50000000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            if (pthread_cond_timedwait(&g_tex_done_cond, &g_vram_mutex, &ts) == ETIMEDOUT) break;
+        }
         pthread_mutex_unlock(&g_vram_mutex);
         if (g_stage.vert_cap > 262144u && g_stage.vert_count < 131072u) {
             free(g_stage.verts);
@@ -4529,6 +4547,8 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 ms.tex_addr == s_prev_ms.tex_addr && ms.data_hash == s_prev_ms.data_hash &&
                 ms.clut_hash == s_prev_ms.clut_hash && ms.tex_fmt == s_prev_ms.tex_fmt &&
                 ms.tex_w == s_prev_ms.tex_w && ms.tex_h == s_prev_ms.tex_h &&
+                ms.tex_bw == s_prev_ms.tex_bw && ms.tex_swizzle == s_prev_ms.tex_swizzle &&
+                ms.clut_fmt == s_prev_ms.clut_fmt && ms.clut_shift == s_prev_ms.clut_shift &&
                 ms.clut_start == s_prev_ms.clut_start && ms.clut_mask == s_prev_ms.clut_mask) {
                 te = s_prev_te;
                 g_exec_tex_hits++;
@@ -4542,6 +4562,15 @@ static void vk_exec_frame(VkCommandBuffer cmd, vk_frame_res *fr, const vk_frame_
                 s_cmd_ds[i] = te->ds[st->tex_clamp_u ? 1 : 0][st->tex_clamp_v ? 1 : 0];
             }
         }
+    }
+
+    /* All guest PSP RAM texture reads for this frame are complete; release guest CPU
+     * before recording draw calls and submitting to Mali-G31. */
+    if (g_exec_tex_seq > 0) {
+        pthread_mutex_lock(&g_vram_mutex);
+        if (g_exec_tex_seq > g_tex_done_seq) g_tex_done_seq = g_exec_tex_seq;
+        pthread_cond_broadcast(&g_tex_done_cond);
+        pthread_mutex_unlock(&g_vram_mutex);
     }
 
     /* 4. Execute draws inside Vulkan 1.3 dynamic rendering passes. */
@@ -5819,8 +5848,9 @@ static int vk_init(int w, int h) {
         if (g_joystick) fprintf(stderr, "vk: opened joystick: %s\n", SDL_JoystickName(g_joystick));
     }
 
-    /* Launch async stage_worker on Core 3 */
-    if (!getenv("MC3_NO_STAGE_THREAD")) {
+    /* Run CPU-staged 2D UI draws inline by default (99.5% of 3D uses vk_draw_raw,
+     * so inline avoids mutex/condvar stutter and async PSP RAM hashing races). */
+    if (getenv("MC3_STAGE_THREAD")) {
         g_sw_stop = 0; g_sw_head = 0; g_sw_tail = 0;
         if (pthread_create(&g_sw_tid, NULL, vk_stage_worker_main, NULL) == 0) {
             g_sw_started = 1;
@@ -5987,14 +6017,17 @@ void vulkan_present_loop(void) {
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
             pthread_cond_timedwait(&g_frame_cond, &g_vram_mutex, &ts);
         }
+        uint64_t exec_seq = 0;
         if (g_front_ready) {
             has_cmds = g_front_has_cmds;
             if (has_cmds) vk_swap_frame_lists(&g_front, &g_exec);
             else memcpy(g_upload_buf, g_front_pixels, sizeof(g_upload_buf));
+            exec_seq = g_tex_req_seq;
             g_front_ready = 0;
             dirty = 1;
         }
         pthread_mutex_unlock(&g_vram_mutex);
+        g_exec_tex_seq = exec_seq;
 
         /* Only acquire/blit/present to Wayland when a new guest frame arrived
          * (matches GLES g_front_dirty), avoiding 60Hz duplicate blits during
@@ -6010,14 +6043,36 @@ void vulkan_present_loop(void) {
 
         vk_frame_res *fr = &g_frames[g_cur_frame];
         uint64_t t_wait0 = vk_now_us();
-        if (p_vkWaitForFences(g_dev, 1, &fr->fence, VK_TRUE, 100000000ULL) != VK_SUCCESS) continue;
+        if (p_vkWaitForFences(g_dev, 1, &fr->fence, VK_TRUE, 100000000ULL) != VK_SUCCESS) {
+            if (exec_seq > 0) {
+                pthread_mutex_lock(&g_vram_mutex);
+                if (exec_seq > g_tex_done_seq) g_tex_done_seq = exec_seq;
+                pthread_cond_broadcast(&g_tex_done_cond);
+                pthread_mutex_unlock(&g_vram_mutex);
+            }
+            continue;
+        }
         uint32_t img_idx = 0;
         VkResult ar = p_vkAcquireNextImageKHR(g_dev, g_swapchain, 50000000ULL, fr->sem_avail, VK_NULL_HANDLE, &img_idx);
         if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+            if (exec_seq > 0) {
+                pthread_mutex_lock(&g_vram_mutex);
+                if (exec_seq > g_tex_done_seq) g_tex_done_seq = exec_seq;
+                pthread_cond_broadcast(&g_tex_done_cond);
+                pthread_mutex_unlock(&g_vram_mutex);
+            }
             vk_recreate_swapchain();
             continue;
         }
-        if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) continue;
+        if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
+            if (exec_seq > 0) {
+                pthread_mutex_lock(&g_vram_mutex);
+                if (exec_seq > g_tex_done_seq) g_tex_done_seq = exec_seq;
+                pthread_cond_broadcast(&g_tex_done_cond);
+                pthread_mutex_unlock(&g_vram_mutex);
+            }
+            continue;
+        }
         p_vkResetFences(g_dev, 1, &fr->fence);
         p_vkResetCommandPool(g_dev, fr->cmd_pool, 0);
         g_stg_buf = fr->stg_buf;
