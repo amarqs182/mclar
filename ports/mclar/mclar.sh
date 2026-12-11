@@ -94,6 +94,7 @@ MC3_DATA="${MC3_DATA:-$PORT_ROOT/data}"
 # so RK3326 stays cool instead of pre-heating to the 85C -> 816 MHz throttle cliff,
 # while boosting immediately to 1.296 GHz during races) and cap GPU at 480 MHz.
 if [ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
+    echo 1008000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq 2>/dev/null || true
     echo 1296000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null || true
     echo schedutil > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || \
         echo ondemand > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
@@ -122,6 +123,7 @@ RC=0
 "$BINARY" -e "$EBOOT_PATH" -d "$MC3_DATA" -r "$MC3_RENDER" || RC=$?
 
 if [ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
+    echo 408000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq 2>/dev/null || true
     echo 1416000 > /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null || true
     echo ondemand > /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
     echo 650000000 > /sys/class/devfreq/ff400000.gpu/max_freq 2>/dev/null || true
