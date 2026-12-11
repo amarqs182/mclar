@@ -4307,10 +4307,15 @@ static void vk_present(void) {
             last_draw_vb = vb;
         }
         if (should_pace) {
+            /* Lock 3D gameplay (frame_draws > 200) cleanly to 30.00 Hz (33,333 us = 2x 60Hz)
+             * so frames finishing in 25-31ms sleep cleanly instead of running uncapped at
+             * 35-39 gfps (which caused frame-drop judder, wasted GPU work and extra CPU heat).
+             * Menus/garage (< 200 draws) stay at 60 Hz (16,667 us). */
+            const uint64_t target_us = (had_draws && frame_draws > 200u) ? 33333ULL : 16667ULL;
             int in_ge_worker = psp_ge_in_worker();
             uint64_t now_us = vk_now_us();
             if (next_present_us == 0) {
-                next_present_us = now_us + 16667ULL;
+                next_present_us = now_us + target_us;
             } else {
                 uint64_t w0 = now_us;
                 int yielded = 0;
@@ -4352,9 +4357,9 @@ static void vk_present(void) {
                 }
                 if (!yielded && !in_ge_worker) psp_threadman_yield_now();
                 pace_wait_ms = (double)(now_us - w0) / 1000.0;
-                next_present_us += 16667ULL;
-                if (next_present_us + 16667ULL < now_us) {
-                    next_present_us = now_us + 16667ULL;
+                next_present_us += target_us;
+                if (next_present_us + target_us < now_us) {
+                    next_present_us = now_us + target_us;
                 }
             }
         }
