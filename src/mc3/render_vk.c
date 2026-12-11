@@ -1204,6 +1204,9 @@ static void vk_update_viewport(int w, int h) {
             g_viewport_y = (h - g_viewport_h) / 2;
         }
     }
+    if (g_viewport_w > 0 && g_viewport_h > 0) {
+        psp_ge_set_aspect((float)g_viewport_w / (float)g_viewport_h);
+    }
 }
 
 /* ---- FBOs & texture cache ----------------------------------------------- */
@@ -2846,8 +2849,10 @@ static void vk_draw_exec(int prim, const psp_vertex *v, int count, const psp_dra
                 float ay = ((float)vw / (float)vh) / (480.0f / 272.0f);
                 for (uint32_t k = 0; k < vcount; k++) dst_base[k].y *= ay;
                 ui_st = *st;
-                ui_st.sc_y0 = (int)floorf(136.0f + ((float)ui_st.sc_y0 - 136.0f) * ay);
-                ui_st.sc_y1 = (int)ceilf(136.0f + ((float)(ui_st.sc_y1 + 1) - 136.0f) * ay) - 1;
+                if (ui_st.sc_y0 > 0)
+                    ui_st.sc_y0 = (int)ceilf(136.0f + ((float)ui_st.sc_y0 - 136.0f) * ay);
+                if (ui_st.sc_y1 < 271)
+                    ui_st.sc_y1 = (int)floorf(136.0f + ((float)(ui_st.sc_y1 + 1) - 136.0f) * ay) - 1;
                 if (ui_st.sc_y0 < 0) ui_st.sc_y0 = 0;
                 if (ui_st.sc_y1 > 271) ui_st.sc_y1 = 271;
                 push_st = &ui_st;
